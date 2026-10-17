@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "ElementCopy Lite",
+  "short_name": "ElementCopy",
+  "version": "1.5.1",
+  "description": "AI Coding 网页 UI 定位：任务就地备注、点击定位、逐项截图及清晰图表摘要。",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "clipboardWrite"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "ElementCopy Lite · 点击开始或退出拾取",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "toggle-picker": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+E",
+        "mac": "Command+Shift+E"
+      },
+      "description": "启动或退出元素拾取"
+    },
+    "copy-selection": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Y",
+        "mac": "Command+Shift+Y"
+      },
+      "description": "复制已选元素定位信息与修改要求"
+    }
+  }
+}
