@@ -1,5 +1,5 @@
 /*
- * ElementCopy Lite V1.5.1 Stable — all code is encapsulated in an isolated content-script world.
+ * ElementCopy Lite V1.5.1+ — all code is encapsulated in an isolated content-script world.
  * No third-party runtime, telemetry, injected page scripts, or remote server.
  */
 (() => {
@@ -13,94 +13,348 @@
   const MAX_ITEMS = 12;
   const STABLE_ATTRS = ['data-testid', 'data-test-id', 'data-test', 'data-cy', 'data-qa', 'data-hook'];
   const MAX_SELECTOR_CHARS = 700;
+  const CAPTURE_MIN_INTERVAL_MS = 550;
+  const SVG_CHILD_TAGS = new Set(['path', 'circle', 'rect', 'line', 'polyline', 'polygon', 'ellipse', 'use', 'tspan']);
+
   const rootHost = document.createElement('elementcopy-lite-root');
   rootHost.setAttribute('data-elementcopy-lite', '');
-  // The host must not block page pointer events. Its internal panel explicitly opts back in.
+  // The host must not block page pointer events. Interactive controls opt back in.
   rootHost.style.cssText = 'all:initial!important;position:fixed!important;inset:0!important;pointer-events:none!important;z-index:2147483647!important;display:block!important;';
   const shadow = rootHost.attachShadow({ mode: 'closed' });
+
   let items = [];
   let activeIndex = -1;
   let hovered = null;
-  let collapsed = false;
+  let paused = false;
+  let multiMode = true;
+  let inlineEditorOpen = false;
+  let drawerOpen = false;
+  let visualPreviewOn = true;
+  let dockPos = null;
+  let undoState = null;
+  let pendingVisualBlob = null;
   let frame = 0;
   let disposed = false;
   let feedbackTimer = 0;
-  let visualPreviewOn = true;
   let locateTimer = 0;
+  let toastTimer = 0;
+  let copyingVisual = false;
+  let lastCaptureAt = 0;
   const disposers = [];
 
   const styles = document.createElement('style');
   styles.textContent = `
-    :host { color-scheme:light dark; --ec-bg:#ffffff; --ec-text:#19202b; --ec-sub:#687285; --ec-line:#e4e8ee; --ec-muted:#f5f7fa; --ec-blue:#2865e9; --ec-shadow:0 16px 55px rgba(22,33,52,.17),0 2px 12px rgba(22,33,52,.08); }
-    *, *::before, *::after {box-sizing:border-box}
-    @media (prefers-color-scheme:dark) { :host {--ec-bg:#20242d;--ec-text:#f4f6fa;--ec-sub:#a8afbc;--ec-line:#3b4250;--ec-muted:#2b303b;--ec-blue:#70a5ff;--ec-shadow:0 20px 56px rgba(0,0,0,.50),0 2px 12px rgba(0,0,0,.28)} }
-    .ec {font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;color:var(--ec-text);font-size:13px;line-height:1.48;-webkit-font-smoothing:antialiased}
-    button,textarea {font:inherit;}
-    button {cursor:pointer;}
-    button:focus-visible,textarea:focus-visible{outline:2px solid var(--ec-blue);outline-offset:2px}
-    .hint {position:fixed;left:50%;top:14px;transform:translateX(-50%);display:flex;align-items:center;gap:10px;padding:8px 9px 8px 12px;background:var(--ec-bg);border:1px solid var(--ec-line);border-radius:100px;box-shadow:var(--ec-shadow);white-space:nowrap;pointer-events:auto;max-width:calc(100vw - 24px);z-index:4}
-    .hint strong{font-size:12px;letter-spacing:-.2px}.hint .hint-copy{color:var(--ec-sub);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    .hint svg{flex:none}.hint-mark{display:grid;place-items:center;color:var(--ec-blue)}
-    .icon-btn {border:0;background:transparent;color:var(--ec-sub);border-radius:8px;width:26px;height:26px;display:grid;place-items:center;padding:0;flex:none}
-    .icon-btn:hover{background:var(--ec-muted);color:var(--ec-text)}
-    .panel {position:fixed;right:18px;bottom:18px;width:min(366px,calc(100vw - 26px));max-height:min(78vh,700px);overflow:auto;overscroll-behavior:contain;pointer-events:auto;z-index:5;background:var(--ec-bg);border:1px solid var(--ec-line);border-radius:17px;box-shadow:var(--ec-shadow);padding:17px;scrollbar-width:thin}
-    .panel[hidden]{display:none!important}.panel-header {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
-    .brand{display:flex;align-items:center;gap:9px}.brand-logo{display:grid;place-items:center;height:31px;width:31px;background:var(--ec-muted);border:1px solid var(--ec-line);color:var(--ec-blue);border-radius:10px}
-    .brand-name{font-weight:700;font-size:14px;letter-spacing:-.45px}.brand-sub{color:var(--ec-sub);font-size:11px}
-    .section-head{display:flex;align-items:center;justify-content:space-between;margin:0 0 8px;font-size:12px;font-weight:650}.count{font-variant-numeric:tabular-nums;color:var(--ec-sub);font-weight:400;font-size:11px}
-    .selection-list{display:flex;flex-direction:column;gap:7px;max-height:230px;overflow:auto;scrollbar-width:thin}
-    .selection-row{border:1px solid var(--ec-line);border-radius:10px;padding:8px 7px;display:flex;align-items:center;gap:6px;min-width:0}
-    .selection-row.active{border-color:var(--ec-blue);background:var(--ec-muted)}
-    .selection-target{background:none;color:inherit;min-width:0;flex:1;display:block;text-align:left;padding:0;border:0;cursor:pointer}
-    .selection-target:hover .selection-title{color:var(--ec-blue)}
-    .selection-note{font-size:10px;color:var(--ec-blue);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px}
-    .selection-note.empty{color:#bb7a2e;opacity:1}
-    .selection-target .selection-title{display:block}
-    .selection-row .selection-number.done{background:#e8f6ef;color:#128052}
-    .locate{color:var(--ec-blue)}
-    .preview-toggle{border:0;background:transparent;color:var(--ec-blue);font:11px/1.3 inherit;padding:0 1px;cursor:pointer}
-    .preview-toggle:hover{text-decoration:underline}
-    .ec-callout{position:fixed;z-index:3;display:flex;align-items:center;gap:6px;max-width:275px;min-width:90px;padding:6px 8px;border:1px solid #6da4ff;background:rgba(255,255,255,.97);box-shadow:0 3px 13px rgba(27,58,117,.19);border-radius:8px;color:#1e375e;font:11px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;pointer-events:none;text-align:left;white-space:nowrap;overflow:hidden}
-    .ec-callout .num{flex:none;border-radius:5px;background:#245fe4;color:white;padding:2px 5px;font-weight:750}
-    .ec-callout .preview{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .ec-callout.empty{border-color:#e6bb74;color:#82521c;background:rgba(255,251,243,.97)}
-    .ec-callout.empty .num{background:#b87c26}
-    .ec-callout.active{box-shadow:0 0 0 2px rgba(42,111,238,.25),0 3px 13px rgba(27,58,117,.19)}
-    .ec-callout:focus-visible{outline:2px solid #2865e9;outline-offset:2px}
-    .locate-pulse{animation:ec-locate-pulse .75s ease-out 2}
-    @keyframes ec-locate-pulse {from{box-shadow:0 0 0 2px rgba(37,99,235,.55)}to{box-shadow:0 0 0 16px rgba(37,99,235,0)}}
-    .selection-actions{display:flex;align-items:center;gap:1px;flex:none}
-    .selection-actions .icon-btn{width:22px;height:23px;border-radius:5px}
-    .selection-actions .icon-btn:disabled{opacity:.25;cursor:not-allowed}
-    .selection-actions .icon-btn:disabled:hover{background:transparent;color:var(--ec-sub)}
-    .level-nav{display:flex;align-items:center;gap:7px;margin-top:8px}
-    .level-btn{display:flex;align-items:center;justify-content:center;gap:5px;background:var(--ec-muted);border:1px solid var(--ec-line);color:var(--ec-text);border-radius:8px;padding:5px 9px;font-size:11px}
-    .level-btn:disabled{opacity:.38;cursor:not-allowed}
-    .level-hint{margin-left:auto;color:var(--ec-sub);font-size:10px;white-space:nowrap}
-    .selection-number{flex:none;display:grid;place-items:center;height:22px;width:22px;border-radius:6px;background:var(--ec-muted);color:var(--ec-blue);font-weight:650;font-size:11px}
-    .selection-text{min-width:0;flex:1}.selection-title{font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.selection-selector{font:11px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ec-sub);white-space:nowrap;text-overflow:ellipsis;overflow:hidden;margin-top:2px}
-    .remove{width:23px;height:23px}.note-label{display:flex;justify-content:space-between;align-items:center;margin:15px 0 7px;font-weight:650;font-size:12px}
-    .note-label span{color:var(--ec-sub);font-weight:400;font-size:11px}
-    textarea{display:block;width:100%;min-height:85px;resize:vertical;max-height:220px;background:var(--ec-muted);color:var(--ec-text);border:1px solid var(--ec-line);border-radius:10px;padding:10px 11px;font-size:12px;line-height:1.6;outline:none}
-    textarea::placeholder{color:var(--ec-sub)}
-    .toolbar{display:flex;gap:7px;margin-top:13px;align-items:center}.btn-visual{padding:0 9px;white-space:nowrap;font-size:11px}.btn-visual:disabled{opacity:.5;cursor:progress}
-    .visual-help{color:var(--ec-sub);font-size:10px;margin-top:5px;line-height:1.4}.btn{display:flex;align-items:center;justify-content:center;gap:7px;border-radius:10px;border:1px solid var(--ec-line);height:37px;padding:0 13px;background:var(--ec-bg);color:var(--ec-text);font-size:12px;font-weight:650}
-    .btn:hover{background:var(--ec-muted)}.btn-primary{flex:1;color:white;background:#2563eb;border-color:#2563eb}.btn-primary:hover{background:#1d4ed8;border-color:#1d4ed8}
-    .shortcuts{margin-top:11px;padding-top:10px;border-top:1px solid var(--ec-line);display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--ec-sub);font-size:11px;min-width:0}
-    .shortcut-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .shortcut-settings{border:0;background:transparent;padding:3px 1px;color:var(--ec-blue);font-size:11px;cursor:pointer;flex:none}
-    .shortcut-settings:hover{text-decoration:underline}
-    .footer{margin-top:7px;font-size:10px;color:var(--ec-sub);text-align:center}.footer kbd{font:inherit;border:1px solid var(--ec-line);padding:0 3px;border-radius:4px}
-    .outline {position:fixed;pointer-events:none;border:2px solid #3478f6;background:rgba(52,120,246,.10);border-radius:5px;z-index:1;box-shadow:0 0 0 1px rgba(255,255,255,.9) inset;}
-    .outline.hover{border:1.5px dashed #3478f6;background:rgba(52,120,246,.065)}
-    .outline.selected{border:2px solid #2865e9;background:rgba(52,120,246,.12)}
-    .outline.selected.active{border-width:3px;box-shadow:0 0 0 2px rgba(40,101,233,.15)}
-    .outline-tag{position:absolute;left:0;top:-23px;height:20px;padding:2px 6px;border-radius:5px;background:#2865e9;color:#fff;white-space:nowrap;font:11px/16px ui-monospace,SFMono-Regular,Consolas,monospace;max-width:180px;overflow:hidden;text-overflow:ellipsis}
-    .outline.hover .outline-tag{background:#172a48}
-    .toast{position:fixed;left:50%;top:62px;transform:translateX(-50%);border-radius:9px;background:#18253d;color:#fff;padding:9px 13px;font-size:12px;box-shadow:0 9px 28px rgba(0,0,0,.2);pointer-events:none;z-index:8;max-width:calc(100vw - 30px)}
-    .toast[hidden]{display:none!important}
-    @media(max-width:550px){.hint {top:8px}.hint-copy{display:none}.panel{right:10px;bottom:10px;padding:14px;max-height:67vh}}
-    @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+    :host {
+      color-scheme: light dark;
+      --ec-bg: #ffffff;
+      --ec-text: #19202b;
+      --ec-sub: #647084;
+      --ec-line: #e2e7ef;
+      --ec-muted: #f3f6fa;
+      --ec-blue: #2563eb;
+      --ec-blue-soft: rgba(37,99,235,.10);
+      --ec-green: #128052;
+      --ec-green-bg: #e8f6ef;
+      --ec-amber: #9b6a20;
+      --ec-amber-bg: #fff8eb;
+      --ec-callout-bg: rgba(255,255,255,.97);
+      --ec-callout-text: #1e375e;
+      --ec-callout-empty-bg: rgba(255,251,243,.97);
+      --ec-callout-empty-text: #82521c;
+      --ec-shadow: 0 14px 44px rgba(18,28,45,.18), 0 2px 10px rgba(18,28,45,.08);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    @media (prefers-color-scheme: dark) {
+      :host {
+        --ec-bg: #1e222b;
+        --ec-text: #f3f5f9;
+        --ec-sub: #a3abb8;
+        --ec-line: #363d4b;
+        --ec-muted: #292e3a;
+        --ec-blue: #6aa1ff;
+        --ec-blue-soft: rgba(106,161,255,.16);
+        --ec-green: #4ade80;
+        --ec-green-bg: rgba(34,197,94,.16);
+        --ec-amber: #fbbf24;
+        --ec-amber-bg: rgba(245,158,11,.16);
+        --ec-callout-bg: rgba(30,34,43,.96);
+        --ec-callout-text: #e6eefc;
+        --ec-callout-empty-bg: rgba(44,36,24,.96);
+        --ec-callout-empty-text: #fcd34d;
+        --ec-shadow: 0 18px 50px rgba(0,0,0,.52), 0 2px 12px rgba(0,0,0,.3);
+      }
+    }
+    .ec { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--ec-text); font-size: 13px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
+    button, textarea { font: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ec-blue); outline-offset: 2px; }
+    [hidden] { display: none !important; }
+
+    /* Top compact floating dock */
+    .dock {
+      position: fixed;
+      left: 50%;
+      top: 12px;
+      transform: translateX(-50%);
+      z-index: 7;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      background: var(--ec-bg);
+      border: 1px solid var(--ec-line);
+      border-radius: 999px;
+      box-shadow: var(--ec-shadow);
+      pointer-events: auto;
+      max-width: calc(100vw - 16px);
+      white-space: nowrap;
+      user-select: none;
+    }
+    .dock.paused { border-color: #d97706; }
+    .dock-drag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 6px 3px 4px;
+      border-radius: 999px;
+      cursor: grab;
+      touch-action: none;
+      color: var(--ec-text);
+      flex: none;
+    }
+    .dock-drag:active { cursor: grabbing; }
+    .dock-mark { display: grid; place-items: center; color: var(--ec-blue); }
+    .dock-title { font-size: 12px; font-weight: 700; letter-spacing: -.2px; }
+    .dock-hint { color: var(--ec-sub); font-size: 11px; padding: 0 4px; overflow: hidden; text-overflow: ellipsis; }
+    .dock-hint.warn { color: var(--ec-amber); font-weight: 600; }
+    .dock-sep { width: 1px; height: 18px; background: var(--ec-line); flex: none; }
+
+    .chip-strip {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      overflow-x: auto;
+      max-width: min(320px, 38vw);
+      scrollbar-width: none;
+      padding: 1px 0;
+    }
+    .chip-strip::-webkit-scrollbar { display: none; }
+    .task-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 999px;
+      border: 1px solid var(--ec-line);
+      background: var(--ec-muted);
+      color: var(--ec-text);
+      font-size: 11px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      flex: none;
+      transition: border-color .12s, background .12s;
+    }
+    .task-chip:hover { border-color: var(--ec-blue); }
+    .task-chip.active { border-color: var(--ec-blue); background: var(--ec-blue-soft); color: var(--ec-blue); }
+    .task-chip .dot { width: 6px; height: 6px; border-radius: 50%; background: #d97706; flex: none; }
+    .task-chip.done .dot { background: #16a34a; }
+
+    .pill-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 999px;
+      border: 1px solid var(--ec-line);
+      background: var(--ec-bg);
+      color: var(--ec-text);
+      font-size: 11px;
+      font-weight: 600;
+      flex: none;
+    }
+    .pill-btn:hover { background: var(--ec-muted); }
+    .pill-btn:disabled { opacity: .5; cursor: progress; }
+    .pill-btn.active { border-color: var(--ec-blue); color: var(--ec-blue); background: var(--ec-blue-soft); }
+    .pill-btn.warn { border-color: #d97706; color: var(--ec-amber); background: var(--ec-amber-bg); }
+    .pill-btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; font-weight: 650; padding: 0 11px; }
+    .pill-btn.primary:hover { background: #1d4ed8; border-color: #1d4ed8; }
+
+    .icon-btn {
+      border: 0;
+      background: transparent;
+      color: var(--ec-sub);
+      border-radius: 8px;
+      width: 26px;
+      height: 26px;
+      display: grid;
+      place-items: center;
+      padding: 0;
+      flex: none;
+    }
+    .icon-btn:hover { background: var(--ec-muted); color: var(--ec-text); }
+    .icon-btn:disabled { opacity: .28; cursor: not-allowed; }
+    .icon-btn:disabled:hover { background: transparent; color: var(--ec-sub); }
+    .dock .icon-btn { border-radius: 999px; }
+
+    /* Optional collapsible task drawer */
+    .drawer {
+      position: fixed;
+      z-index: 6;
+      width: min(352px, calc(100vw - 16px));
+      max-height: min(58vh, 460px);
+      display: flex;
+      flex-direction: column;
+      background: var(--ec-bg);
+      border: 1px solid var(--ec-line);
+      border-radius: 15px;
+      box-shadow: var(--ec-shadow);
+      padding: 13px;
+      pointer-events: auto;
+    }
+    .drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 9px; }
+    .drawer-title { font-size: 12px; font-weight: 700; display: flex; align-items: center; gap: 7px; }
+    .count { font-variant-numeric: tabular-nums; color: var(--ec-sub); font-weight: 400; font-size: 11px; }
+    .drawer-tools { display: flex; align-items: center; gap: 8px; }
+    .preview-toggle { border: 0; background: transparent; color: var(--ec-blue); font-size: 11px; padding: 2px 4px; border-radius: 6px; }
+    .preview-toggle:hover { background: var(--ec-muted); }
+
+    .selection-list { display: flex; flex-direction: column; gap: 6px; overflow: auto; scrollbar-width: thin; min-height: 0; flex: 1; padding-right: 2px; }
+    .selection-row { border: 1px solid var(--ec-line); border-radius: 10px; padding: 7px; display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .selection-row.active { border-color: var(--ec-blue); background: var(--ec-muted); }
+    .selection-number { flex: none; display: grid; place-items: center; height: 22px; width: 22px; border-radius: 6px; background: var(--ec-muted); color: var(--ec-blue); font-weight: 650; font-size: 11px; }
+    .selection-number.done { background: var(--ec-green-bg); color: var(--ec-green); }
+    .selection-target { background: none; color: inherit; min-width: 0; flex: 1; display: block; text-align: left; padding: 0; border: 0; }
+    .selection-target:hover .selection-title { color: var(--ec-blue); }
+    .selection-title { font-weight: 600; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+    .selection-selector { font: 11px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--ec-sub); white-space: nowrap; text-overflow: ellipsis; overflow: hidden; margin-top: 1px; }
+    .selection-note { font-size: 10px; color: var(--ec-blue); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+    .selection-note.empty { color: var(--ec-amber); }
+    .selection-actions { display: flex; align-items: center; gap: 1px; flex: none; }
+    .selection-actions .icon-btn { width: 22px; height: 23px; border-radius: 5px; }
+    .locate { color: var(--ec-blue); }
+
+    .shortcuts { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--ec-line); display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--ec-sub); font-size: 11px; min-width: 0; }
+    .shortcut-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .shortcut-settings { border: 0; background: transparent; padding: 2px; color: var(--ec-blue); font-size: 11px; flex: none; }
+    .shortcut-settings:hover { text-decoration: underline; }
+    .drawer-foot { margin-top: 6px; font-size: 10px; color: var(--ec-sub); display: flex; justify-content: space-between; gap: 8px; }
+
+    /* Anchored inline note editor right next to the selected element */
+    .inline-editor {
+      position: fixed;
+      z-index: 5;
+      width: min(300px, calc(100vw - 16px));
+      background: var(--ec-bg);
+      border: 1.5px solid var(--ec-blue);
+      border-radius: 13px;
+      box-shadow: var(--ec-shadow);
+      padding: 9px 10px 8px;
+      pointer-events: auto;
+    }
+    .ie-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
+    .ie-identity { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+    .ie-num { flex: none; padding: 1px 6px; border-radius: 6px; background: #2563eb; color: #fff; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .ie-title { font-size: 12px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ie-actions { display: flex; align-items: center; gap: 1px; flex: none; }
+    .ie-actions .icon-btn { width: 23px; height: 23px; border-radius: 6px; }
+    .ie-note {
+      display: block;
+      width: 100%;
+      min-height: 44px;
+      max-height: 132px;
+      resize: none;
+      overflow-y: auto;
+      background: var(--ec-muted);
+      color: var(--ec-text);
+      border: 1px solid var(--ec-line);
+      border-radius: 9px;
+      padding: 7px 9px;
+      font-size: 12px;
+      line-height: 1.5;
+      outline: none;
+    }
+    .ie-note::placeholder { color: var(--ec-sub); }
+    .ie-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 10px; color: var(--ec-sub); }
+    .ie-selector { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ie-hint { flex: none; white-space: nowrap; }
+
+    /* Passive highlights & in-page callouts */
+    .outline { position: fixed; pointer-events: none; border: 2px solid #3478f6; background: rgba(52,120,246,.10); border-radius: 5px; z-index: 1; box-shadow: 0 0 0 1px rgba(255,255,255,.85) inset; }
+    .outline.hover { border: 1.5px dashed #3478f6; background: rgba(52,120,246,.065); }
+    .outline.selected { border: 2px solid #2865e9; background: rgba(52,120,246,.12); }
+    .outline.selected.active { border-width: 3px; box-shadow: 0 0 0 2px rgba(40,101,233,.20); }
+    .outline-tag { position: absolute; left: 0; top: -22px; height: 19px; padding: 1px 6px; border-radius: 5px; background: #2865e9; color: #fff; white-space: nowrap; font: 11px/16px ui-monospace, SFMono-Regular, Consolas, monospace; max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
+    .outline.hover .outline-tag { background: #172a48; }
+
+    .ec-callout {
+      position: fixed;
+      z-index: 3;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      max-width: 260px;
+      min-width: 64px;
+      padding: 5px 8px;
+      border: 1px solid #6da4ff;
+      background: var(--ec-callout-bg);
+      box-shadow: 0 3px 12px rgba(27,58,117,.18);
+      border-radius: 8px;
+      color: var(--ec-callout-text);
+      font: 11px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      pointer-events: none;
+      text-align: left;
+      white-space: nowrap;
+      overflow: hidden;
+    }
+    .ec-callout .num { flex: none; border-radius: 5px; background: #245fe4; color: #fff; padding: 1px 5px; font-weight: 700; }
+    .ec-callout .preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ec-callout.empty { border-color: #e6bb74; color: var(--ec-callout-empty-text); background: var(--ec-callout-empty-bg); }
+    .ec-callout.empty .num { background: #b87c26; }
+    .ec-callout.active { box-shadow: 0 0 0 2px rgba(42,111,238,.25), 0 3px 12px rgba(27,58,117,.18); }
+
+    .locate-pulse { animation: ec-locate-pulse .75s ease-out 2; }
+    @keyframes ec-locate-pulse { from { box-shadow: 0 0 0 2px rgba(37,99,235,.55); } to { box-shadow: 0 0 0 16px rgba(37,99,235,0); } }
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      top: 64px;
+      transform: translateX(-50%);
+      border-radius: 10px;
+      background: #18253d;
+      color: #fff;
+      padding: 8px 12px;
+      font-size: 12px;
+      box-shadow: 0 9px 28px rgba(0,0,0,.24);
+      pointer-events: none;
+      z-index: 8;
+      max-width: calc(100vw - 24px);
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .toast.interactive { pointer-events: auto; }
+    .toast-action {
+      border: 1px solid rgba(255,255,255,.32);
+      background: rgba(255,255,255,.12);
+      color: #fff;
+      border-radius: 6px;
+      padding: 2px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      flex: none;
+    }
+    .toast-action:hover { background: rgba(255,255,255,.22); }
+
+    @media (max-width: 640px) {
+      .dock { padding: 5px 7px; gap: 4px; }
+      .dock-title, .dock-hint { display: none; }
+      .chip-strip { max-width: 34vw; }
+    }
+    @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
   `;
   shadow.append(styles);
 
@@ -110,34 +364,34 @@
     if (text != null) el.textContent = String(text);
     return el;
   };
-  const svg = (name, size = 16) => {
+  const svg = (name, size = 15) => {
     const wrap = document.createElement('span');
-    wrap.style.cssText = `display:inline-flex;width:${size}px;height:${size}px;align-items:center;justify-content:center`;
+    wrap.style.cssText = `display:inline-flex;width:${size}px;height:${size}px;align-items:center;justify-content:center;flex:none`;
     wrap.innerHTML = ({
       cross: '<path d="M18 6 6 18M6 6l12 12"/>',
       scan: '<path d="M7 3H5a2 2 0 0 0-2 2v2m14-4h2a2 2 0 0 1 2 2v2M3 17v2a2 2 0 0 0 2 2h2m14-4v2a2 2 0 0 1-2 2h-2"/><rect x="8" y="8" width="8" height="8" rx="2"/>',
       copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
       check: '<path d="m5 12 4 4L19 6"/>',
-      plus: '<path d="M12 5v14M5 12h14"/>',
       trash: '<path d="M3 6h18m-2 0-.8 14H5.8L5 6m3 0V4h8v2m-6 4v7m4-7v7"/>',
-      arrow: '<path d="m9 18 6-6-6-6"/>',
-      minus: '<path d="M5 12h14"/>',
       keyboard: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/>',
       up: '<path d="m18 15-6-6-6 6"/>',
       down: '<path d="m6 9 6 6 6-6"/>',
       camera: '<path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="3"/>',
-      locate: '<circle cx="12" cy="12" r="7"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>'
+      locate: '<circle cx="12" cy="12" r="7"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>',
+      pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
+      play: '<polygon points="6 4 20 12 6 20 6 4"/>',
+      list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>'
     })[name] || '';
     const markup = wrap.innerHTML;
     wrap.innerHTML = `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${markup}</svg>`;
     return wrap;
   };
-  const iconButton = (icon, title, fn) => {
+  const iconButton = (icon, title, fn, size = 15) => {
     const el = $('button', 'icon-btn');
     el.type = 'button';
     el.title = title;
     el.setAttribute('aria-label', title);
-    el.append(svg(icon, 15));
+    el.append(svg(icon, size));
     el.addEventListener('click', fn);
     return el;
   };
@@ -150,7 +404,7 @@
     } catch (_) { showToast('请手动打开 chrome://extensions/shortcuts'); }
   }
 
-  // Passive highlighters live behind all user-interactive controls.
+  // Passive highlight layer behind dock, drawer, and inline editor.
   const marksLayer = $('div', 'ec');
   shadow.append(marksLayer);
   const hoverBox = $('div', 'outline hover');
@@ -161,114 +415,218 @@
   const selectedBoxes = [];
   const callouts = [];
 
-  const hint = $('div', 'ec hint');
-  const hintMark = $('span', 'hint-mark');
-  hintMark.append(svg('scan', 17));
-  const hintCopy = $('span', 'hint-copy', '点击选择 · Shift 多选 · 双击复制');
-  hint.append(hintMark, $('strong', '', 'ElementCopy'), hintCopy);
-  const reopenBtn = $('button', 'icon-btn');
-  reopenBtn.type = 'button';
-  reopenBtn.textContent = '查看';
-  reopenBtn.style.cssText = 'font-size:11px;width:auto;min-width:28px;display:none';
-  reopenBtn.title = '查看已选元素';
-  reopenBtn.addEventListener('click', () => { collapsed = false; updateHint(); });
-  hint.append(reopenBtn, iconButton('keyboard', '设置启动 / 复制快捷键', openShortcutSettings), iconButton('cross', '退出拾取 (Esc)', destroy));
-  shadow.append(hint);
+  // Compact top floating dock
+  const dock = $('div', 'ec dock');
+  dock.setAttribute('role', 'region');
+  dock.setAttribute('aria-label', 'ElementCopy 悬浮工具栏');
 
-  const panel = $('section', 'ec panel');
-  panel.setAttribute('role', 'dialog');
-  panel.setAttribute('aria-label', 'ElementCopy 元素定位面板');
-  panel.hidden = true;
-  const panelHead = $('div', 'panel-header');
-  const brand = $('div', 'brand');
-  const brandIcon = $('div', 'brand-logo');
-  brandIcon.append(svg('scan', 17));
-  const brandNames = $('div');
-  brandNames.append($('div', 'brand-name', 'ElementCopy Lite'), $('div', 'brand-sub', 'UI 定位 · AI Coding'));
-  brand.append(brandIcon, brandNames);
-  const headerBtns = $('div');
-  headerBtns.style.cssText = 'display:flex;align-items:center;gap:2px';
-  headerBtns.append(iconButton('minus', '暂时收起面板，继续拾取', () => { collapsed = true; updateHint(); }), iconButton('cross', '退出拾取 (Esc)', destroy));
-  panelHead.append(brand, headerBtns);
-  const sectionHead = $('div', 'section-head');
-  const count = $('span', 'count', '0 / 12');
-  const selectionTitle = $('span', '', '已选择元素');
-  const headerTools = $('span');
-  headerTools.style.cssText = 'display:flex;align-items:center;gap:9px';
-  const togglePreview = $('button', 'preview-toggle', '隐藏页内备注');
-  togglePreview.type = 'button';
-  togglePreview.title = '显示或隐藏网页选中位置的任务备注标签';
-  togglePreview.addEventListener('click', () => {
-    visualPreviewOn = !visualPreviewOn;
-    togglePreview.textContent = visualPreviewOn ? '隐藏页内备注' : '显示页内备注';
+  const dockDrag = $('div', 'dock-drag');
+  dockDrag.title = '按住拖动工具栏位置';
+  const dockMark = $('span', 'dock-mark');
+  dockMark.append(svg('scan', 16));
+  const dockTitle = $('span', 'dock-title', 'ElementCopy');
+  dockDrag.append(dockMark, dockTitle);
+
+  const dockHint = $('span', 'dock-hint', '点击选元素 · 双击快速复制');
+  const chipStrip = $('div', 'chip-strip');
+  chipStrip.setAttribute('aria-label', '已选任务序号');
+
+  const dockSep = $('span', 'dock-sep');
+
+  const pauseBtn = $('button', 'pill-btn');
+  pauseBtn.type = 'button';
+  pauseBtn.addEventListener('click', () => {
+    paused = !paused;
+    if (paused) hovered = null;
+    updateDock();
+    updateInlineEditor();
     scheduleDraw();
   });
-  headerTools.append(togglePreview, count);
-  sectionHead.append(selectionTitle, headerTools);
+
+  const modeBtn = $('button', 'pill-btn');
+  modeBtn.type = 'button';
+  modeBtn.addEventListener('click', () => {
+    multiMode = !multiMode;
+    updateDock();
+    showToast(multiMode ? '已切到连选模式：点击新元素直接追加' : '已切到单选模式：点击新元素替换（按住 Shift 仍可多选）');
+  });
+
+  const drawerBtn = $('button', 'pill-btn');
+  drawerBtn.type = 'button';
+  drawerBtn.addEventListener('click', () => {
+    drawerOpen = !drawerOpen;
+    updateDrawer();
+    positionDrawer();
+  });
+
+  const visualBtn = $('button', 'pill-btn');
+  visualBtn.type = 'button';
+  visualBtn.title = '逐项定位页面中的已选元素，分别截图并合成一张带独立备注的 PNG';
+  visualBtn.append(svg('camera', 13), document.createTextNode('附图'));
+  visualBtn.addEventListener('click', copyWithVisual);
+
+  const copyBtn = $('button', 'pill-btn primary');
+  copyBtn.type = 'button';
+  copyBtn.append(svg('copy', 13), document.createTextNode('复制'));
+  copyBtn.addEventListener('click', copyToClipboard);
+
+  const clearBtn = iconButton('trash', '清空已选元素', () => {
+    if (!items.length) return;
+    saveUndo('已清空所选元素');
+    items = [];
+    activeIndex = -1;
+    inlineEditorOpen = false;
+    drawerOpen = false;
+    hovered = null;
+    clearTimeout(feedbackTimer);
+    render();
+  }, 14);
+
+  const shortcutIconBtn = iconButton('keyboard', '设置启动 / 复制快捷键', openShortcutSettings, 14);
+  const exitBtn = iconButton('cross', '退出拾取 (Esc)', destroy, 14);
+
+  dock.append(
+    dockDrag, dockHint, chipStrip, dockSep,
+    pauseBtn, modeBtn, drawerBtn, visualBtn, copyBtn, clearBtn, shortcutIconBtn, exitBtn
+  );
+  shadow.append(dock);
+
+  // Drag-to-move dock (prevents top-center dock from blocking elements beneath it)
+  let dragState = null;
+  dockDrag.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const r = dock.getBoundingClientRect();
+    dragState = { startX: e.clientX, startY: e.clientY, origLeft: r.left, origTop: r.top, moved: false };
+    dockDrag.setPointerCapture?.(e.pointerId);
+  });
+  dockDrag.addEventListener('pointermove', (e) => {
+    if (!dragState) return;
+    const dx = e.clientX - dragState.startX;
+    const dy = e.clientY - dragState.startY;
+    if (!dragState.moved && Math.hypot(dx, dy) < 4) return;
+    dragState.moved = true;
+    const r = dock.getBoundingClientRect();
+    const left = Math.max(8, Math.min(innerWidth - r.width - 8, dragState.origLeft + dx));
+    const top = Math.max(8, Math.min(innerHeight - r.height - 8, dragState.origTop + dy));
+    dockPos = { left, top };
+    applyDockPosition();
+    if (drawerOpen) positionDrawer();
+  });
+  const endDrag = () => { dragState = null; };
+  dockDrag.addEventListener('pointerup', endDrag);
+  dockDrag.addEventListener('pointercancel', endDrag);
+
+  function applyDockPosition() {
+    if (!dockPos) {
+      dock.style.left = '50%';
+      dock.style.top = '12px';
+      dock.style.transform = 'translateX(-50%)';
+      return;
+    }
+    const r = dock.getBoundingClientRect();
+    dockPos.left = Math.max(8, Math.min(innerWidth - r.width - 8, dockPos.left));
+    dockPos.top = Math.max(8, Math.min(innerHeight - r.height - 8, dockPos.top));
+    dock.style.left = `${dockPos.left}px`;
+    dock.style.top = `${dockPos.top}px`;
+    dock.style.transform = 'none';
+  }
+
+  // Collapsible task list drawer (hidden by default to keep screen open)
+  const drawer = $('section', 'ec drawer');
+  drawer.setAttribute('role', 'dialog');
+  drawer.setAttribute('aria-label', 'ElementCopy 任务清单');
+  drawer.hidden = true;
+  const drawerHead = $('div', 'drawer-head');
+  const drawerTitleWrap = $('div', 'drawer-title');
+  const drawerTitle = $('span', '', '任务清单');
+  const count = $('span', 'count', '0 / 12');
+  drawerTitleWrap.append(drawerTitle, count);
+  const drawerTools = $('div', 'drawer-tools');
+  const togglePreview = $('button', 'preview-toggle', '隐藏页内标签');
+  togglePreview.type = 'button';
+  togglePreview.addEventListener('click', () => {
+    visualPreviewOn = !visualPreviewOn;
+    togglePreview.textContent = visualPreviewOn ? '隐藏页内标签' : '显示页内标签';
+    scheduleDraw();
+  });
+  drawerTools.append(togglePreview, iconButton('cross', '收起清单 (Esc)', () => { drawerOpen = false; updateDrawer(); }, 14));
+  drawerHead.append(drawerTitleWrap, drawerTools);
+
   const selectedList = $('div', 'selection-list');
   selectedList.setAttribute('aria-label', '已选择的元素');
-  const levelNav = $('div', 'level-nav');
-  const upBtn = $('button', 'level-btn');
-  upBtn.type = 'button';
-  upBtn.title = '选择当前目标的父元素（↑）';
-  upBtn.append(svg('up', 13), document.createTextNode('父级 ↑'));
-  upBtn.addEventListener('click', () => navigateParent());
-  const downBtn = $('button', 'level-btn');
-  downBtn.type = 'button';
-  downBtn.title = '返回刚才的子元素（↓）';
-  downBtn.append(svg('down', 13), document.createTextNode('返回 ↓'));
-  downBtn.addEventListener('click', () => navigateChild());
-  levelNav.append(upBtn, downBtn, $('span', 'level-hint', '双击元素快速复制'));
-  const noteLabel = $('label', 'note-label');
-  const noteTitle = $('span', '', '修改要求');
-  // Override the generic hint style for left side text.
-  noteTitle.style.cssText = 'color:var(--ec-text);font-size:12px;font-weight:650';
-  const noteMeta = $('span', '', '可选');
-  noteLabel.append(noteTitle, noteMeta);
-  const note = $('textarea');
+
+  const shortcuts = $('div', 'shortcuts');
+  const shortcutText = $('span', 'shortcut-text', '启动 / 复制：读取快捷键…');
+  const shortcutSettings = $('button', 'shortcut-settings', '设置 ›');
+  shortcutSettings.type = 'button';
+  shortcutSettings.addEventListener('click', openShortcutSettings);
+  shortcuts.append(shortcutText, shortcutSettings);
+
+  const drawerFoot = $('div', 'drawer-foot');
+  drawerFoot.append($('span', '', '点击任务跳转并就地编辑 · 方向键 ↑↓ 调父子级'), $('span', '', 'Esc 收起/退出'));
+  drawer.append(drawerHead, selectedList, shortcuts, drawerFoot);
+  shadow.append(drawer);
+
+  // Anchored inline note editor right next to the selected element
+  const inlineEditor = $('section', 'ec inline-editor');
+  inlineEditor.setAttribute('role', 'dialog');
+  inlineEditor.setAttribute('aria-label', '当前元素修改要求');
+  inlineEditor.hidden = true;
+
+  const ieHead = $('div', 'ie-head');
+  const ieIdentity = $('div', 'ie-identity');
+  const ieNum = $('span', 'ie-num', '#1');
+  const ieTitle = $('span', 'ie-title', '');
+  ieIdentity.append(ieNum, ieTitle);
+
+  const ieActions = $('div', 'ie-actions');
+  const ieUpBtn = iconButton('up', '选择父元素 (↑)', () => navigateParent(), 14);
+  const ieDownBtn = iconButton('down', '返回子元素 (↓)', () => navigateChild(), 14);
+  const ieDelBtn = iconButton('trash', '移除此元素', () => {
+    if (activeIndex >= 0) removeTask(activeIndex);
+  }, 13);
+  const ieDoneBtn = iconButton('check', '完成并收起气泡 (Enter)', () => closeInlineEditor(), 14);
+  ieActions.append(ieUpBtn, ieDownBtn, ieDelBtn, ieDoneBtn);
+  ieHead.append(ieIdentity, ieActions);
+
+  const note = $('textarea', 'ie-note');
   note.id = 'elementcopy-lite-note';
-  note.placeholder = '例如：把这个按钮改成圆角，点击后显示成功提示…';
+  note.maxLength = 4000;
+  note.placeholder = '输入修改要求… (Enter 收起 · Shift+Enter 换行)';
   note.setAttribute('aria-label', '当前元素的修改要求');
-  // Keep each draft on its own selected item, never in a shared global textarea.
+
+  function syncNoteHeight() {
+    note.style.height = 'auto';
+    note.style.height = `${Math.max(44, Math.min(132, note.scrollHeight))}px`;
+  }
+
   note.addEventListener('input', () => {
     const curr = currentItem();
     if (!curr) return;
     curr.note = note.value;
-    updateNoteMeta();
+    syncNoteHeight();
+    updateInlineMeta();
     updateRowNote(activeIndex);
+    updateChipNote(activeIndex);
     scheduleDraw();
   });
-  note.maxLength = 4000;
-  noteLabel.htmlFor = note.id;
-  const toolbar = $('div', 'toolbar');
-  const clearBtn = $('button', 'btn');
-  clearBtn.type = 'button';
-  clearBtn.append(svg('trash', 14), document.createTextNode('清空'));
-  clearBtn.addEventListener('click', () => { items = []; activeIndex = -1; hovered = null; clearTimeout(feedbackTimer); render(); });
-  const copyBtn = $('button', 'btn btn-primary');
-  copyBtn.type = 'button';
-  copyBtn.append(svg('copy', 15), document.createTextNode('复制给 AI'));
-  copyBtn.addEventListener('click', copyToClipboard);
-  const visualBtn = $('button', 'btn btn-visual');
-  visualBtn.type = 'button';
-  visualBtn.title = '逐项定位页面中的已选元素，分别截图并合成一张带独立备注的 PNG；完成后恢复原滚动位置';
-  visualBtn.append(svg('camera', 14), document.createTextNode('附图复制'));
-  visualBtn.addEventListener('click', copyWithVisual);
-  toolbar.append(clearBtn, visualBtn, copyBtn);
-  const shortcuts = $('div', 'shortcuts');
-  const shortcutText = $('span', 'shortcut-text', '启动 / 复制：读取快捷键…');
-  shortcutText.title = '启动 / 复制快捷键（可自定义）';
-  const shortcutSettings = $('button', 'shortcut-settings', '设置快捷键 ›');
-  shortcutSettings.type = 'button';
-  shortcutSettings.addEventListener('click', openShortcutSettings);
-  shortcuts.append(shortcutText, shortcutSettings);
-  const footer = $('div', 'footer');
-  footer.append('列表 ↑↓ 调整任务顺序 · 方向键切换元素层级 · ', $('kbd', '', 'Esc'), ' 退出');
-  const visualHelp = $('div', 'visual-help', '点击任务可跳转并高亮；页内标签显示备注。附图复制会逐项滚动截图，再恢复页面位置；请检查隐私。');
-  panel.append(panelHead, sectionHead, selectedList, levelNav, noteLabel, note, toolbar, visualHelp, shortcuts, footer);
-  shadow.append(panel);
-  // Show the actual shortcuts reported by Chrome, including user overrides.
-  // A blank shortcut means Chrome could not bind it (often due to a conflict).
+
+  note.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeInlineEditor();
+    }
+  });
+
+  const ieFoot = $('div', 'ie-foot');
+  const ieSelector = $('span', 'ie-selector', '');
+  const ieHint = $('span', 'ie-hint', 'Enter 完成');
+  ieFoot.append(ieSelector, ieHint);
+  inlineEditor.append(ieHead, note, ieFoot);
+  shadow.append(inlineEditor);
+
   function loadShortcuts() {
     try {
       chrome.runtime.sendMessage({ type: 'ELEMENTCOPY_LITE_SHORTCUTS' }, (reply) => {
@@ -284,20 +642,21 @@
         const copy = shortcutFor('copy-selection');
         if (!startup || !copy) {
           const missing = [!startup && '启动', !copy && '复制'].filter(Boolean).join('、');
-          shortcutText.textContent = `⚠ ${missing}快捷键未绑定 · 点击设置`;
+          shortcutText.textContent = `⚠ ${missing}快捷键未绑定`;
           shortcutText.style.color = '#d97706';
           shortcutSettings.textContent = '去绑定 ›';
-          shortcutSettings.title = '建议启动 ⌘/Ctrl+Shift+E，复制 ⌘/Ctrl+Shift+Y；Chrome 可能因冲突或升级保留空绑定';
+          shortcutSettings.title = '建议启动 ⌘/Ctrl+Shift+E，复制 ⌘/Ctrl+Shift+Y';
         } else {
           shortcutText.textContent = `启动 ${pretty(startup)} · 复制 ${pretty(copy)}`;
           shortcutText.style.color = '';
-          shortcutSettings.textContent = '设置快捷键 ›';
+          shortcutSettings.textContent = '设置 ›';
           shortcutSettings.title = '在 Chrome 原生扩展快捷键页面修改';
         }
         shortcutText.title = shortcutText.textContent;
       });
     } catch (_) { shortcutText.textContent = '快捷键可在扩展设置中修改'; }
   }
+
   const toast = $('div', 'ec toast');
   toast.setAttribute('role', 'status');
   toast.setAttribute('aria-live', 'polite');
@@ -319,15 +678,12 @@
   const isSensitive = (el) => {
     try {
       if (el.matches('input[type="password"],input[type="hidden"],input[type="file"]')) return true;
-      // closest() cannot cross Shadow DOM; walk hosts to respect privacy wrappers.
       for (let node = el, depth = 0; node && depth < 28; node = composedParent(node), depth++) {
         if (node.matches('[data-private],[data-sensitive],[data-secret]')) return true;
       }
     } catch {}
     return false;
   };
-  // SVG charts often expose dozens of axis tick labels as textContent. That is not
-  // the selected element's accessible name, and is rarely useful for AI edits.
   const isChartSVG = (el) => {
     if (el?.localName !== 'svg') return false;
     try {
@@ -354,7 +710,6 @@
     if (tag === 'svg') return isChartSVG(el) ? '图表' : '图标';
     return tag;
   };
-  // Hidden, password and payment/autofill form controls are not allowed into a prompt.
   const sensitiveField = (el) => {
     if (isSensitive(el)) return true;
     const field = el.closest('input,textarea,select,[contenteditable]');
@@ -375,10 +730,8 @@
       const title = el.querySelector(':scope > title');
       if (title?.textContent) return concise(title.textContent, 100);
       if (isChartSVG(el)) return 'SVG 图表区域（含图形与坐标标签）';
-      // Never present all descendant <text> elements as an icon's description.
       return '';
     }
-    // textContent is cheaper and more stable than innerText, but only sample 100 characters.
     return concise(el.textContent, 100);
   };
   const cssEscape = (v) => {
@@ -386,11 +739,9 @@
     return String(v).replace(/(^[0-9])|([^a-zA-Z0-9_-])/g, (match, digit) => digit ? `\\3${digit} ` : `\\${match}`);
   };
   const escapeAttr = (v) => String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '');
-  // Uniqueness in the current DOM is NOT evidence of stability across reloads.
-  // X/Twitter and many SPA frameworks routinely synthesize one-off IDs/classes.
   const isGeneratedIdentifier = (value) => {
     const v = String(value || '');
-    return /^_[a-z0-9-]{12,}_\d+$/i.test(v) // Google Search IDs often end in a transient numeric suffix
+    return /^_[a-z0-9-]{12,}_\d+$/i.test(v)
       || /^(?:id__|react-select-|radix-|headlessui-|ember|:r[0-9a-z]+:|rc_select_)/i.test(v)
       || /^[a-f0-9]{8,}$/i.test(v)
       || /(?:^|[-_])[a-z0-9]{10,}$/i.test(v)
@@ -407,7 +758,6 @@
   const tagOf = (el) => el.localName || el.tagName.toLowerCase();
   const isUnique = (root, selector, el) => {
     try {
-      // Avoid a document-wide TreeWalker for each candidate.
       const hits = root.querySelectorAll(selector);
       return hits.length === 1 && hits[0] === el;
     } catch { return false; }
@@ -415,7 +765,6 @@
   function withinRootSelector(el, root) {
     const segment = (node) => {
       const tag = tagOf(node);
-      // Explicit QA hooks are often more stable across refactors than generated IDs.
       for (const key of STABLE_ATTRS) {
         const val = node.getAttribute(key);
         if (val && val.length <= 90 && !isGeneratedIdentifier(val)) {
@@ -446,7 +795,6 @@
       if (part.stable || isUnique(root, path, el)) return path;
       node = parent;
     }
-    // Document root (html) or shadow root reached; the structural path is deterministic.
     const full = segments.join(' > ');
     return isUnique(root, full, el) ? full : '[unresolvable]';
   }
@@ -479,8 +827,11 @@
       full = `${framePart} >>> ${full}`;
       frame = frame.ownerDocument?.defaultView?.frameElement;
     }
-    return { short, full: full.slice(0, MAX_SELECTOR_CHARS),
-      strategy: frameDepth ? '同源 iframe 内路径（需按 frame 分层定位）' : selectorStrategy(short) };
+    return {
+      short,
+      full: full.slice(0, MAX_SELECTOR_CHARS),
+      strategy: frameDepth ? '同源 iframe 内路径（需按 frame 分层定位）' : selectorStrategy(short)
+    };
   };
   const breadcrumb = (el) => {
     const ancestors = [];
@@ -498,16 +849,14 @@
     const keys = ['role', 'aria-label', 'title', 'alt', 'placeholder', 'type', ...STABLE_ATTRS];
     return keys.map((key) => {
       const value = el.getAttribute(key);
-      if (!value || key === 'type' && ['password', 'hidden', 'file'].includes(value)) return '';
+      if (!value || (key === 'type' && ['password', 'hidden', 'file'].includes(value))) return '';
       return `${key}="${concise(value, 60).replace(/"/g, "'")}"`;
     }).filter(Boolean).slice(0, 5).join(' ');
   };
   const nearContext = (el) => {
-    // SVG axis text is decorative context, not a nearby paragraph.
     if (el.localName === 'svg' || sensitiveField(el)) return '';
     const parent = el.parentElement;
     if (!parent || parent.matches('body,html') || hasSensitiveDescendants(parent)) return '';
-    // Restrict context to a small, nearby container; avoid copying whole tables or pages.
     if (parent.children.length > 20 || (parent.textContent || '').length > 400) return '';
     return concise(parent.textContent, 105);
   };
@@ -535,7 +884,6 @@
       if (['html', 'body'].includes(node.localName)) break;
       if (!node.matches('main,section,article,form,nav,aside,header,footer,[role="region"],[role="dialog"],[role="main"]')) continue;
       const name = node.getAttribute('aria-label') || node.getAttribute('data-testid') || '';
-      // A heading from another nested section would mislabel this whole region.
       const heading = node.querySelector(':scope > h1,:scope > h2,:scope > h3,:scope > h4,:scope > [role="heading"]');
       const headingName = heading && !sensitiveField(heading) ? concise(heading.textContent, 55) : '';
       const descriptor = [node.localName, concise(name || headingName, 55)].filter(Boolean).join(' · ');
@@ -584,6 +932,31 @@
       note: '', forward: []
     };
   };
+
+  // Recover disconnected SPA elements if their unique selector still resolves cleanly.
+  function resolveItemElement(item) {
+    if (item.el?.isConnected) return item.el;
+    const path = item.selector?.full || item.selector?.short;
+    if (!path || path === '[unresolvable]' || path === '[closed Shadow DOM]') return null;
+    try {
+      const segments = path.split(' >>> ').map((s) => s.trim()).filter(Boolean);
+      let ctx = document;
+      for (let i = 0; i < segments.length; i++) {
+        const hits = ctx.querySelectorAll(segments[i]);
+        if (hits.length !== 1) return null;
+        const found = hits[0];
+        if (i === segments.length - 1) {
+          item.el = found;
+          return found;
+        }
+        if (found.localName === 'iframe' && found.contentDocument) ctx = found.contentDocument;
+        else if (found.shadowRoot) ctx = found.shadowRoot;
+        else return null;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   const currentItem = () => items[activeIndex] || null;
   function usableParent(el) {
     const parent = composedParent(el);
@@ -592,12 +965,14 @@
   function navigateParent() {
     const curr = currentItem();
     if (!curr) return;
-    const parent = usableParent(curr.el);
+    const el = resolveItemElement(curr);
+    if (!el) return showToast('网页内容已变化，此元素已失效');
+    const parent = usableParent(el);
     if (!parent) return showToast('已经到达可选的最高层级');
     if (items.some((item, i) => i !== activeIndex && item.el === parent)) return showToast('父元素已在选择列表中');
-    items[activeIndex] = { ...capture(parent), note: curr.note, forward: [...curr.forward, curr.el] };
+    items[activeIndex] = { ...capture(parent), note: curr.note, forward: [...curr.forward, el] };
     hovered = null;
-    render();
+    render({ focusEditor: inlineEditorOpen });
   }
   function navigateChild() {
     const curr = currentItem();
@@ -608,33 +983,223 @@
     if (items.some((item, i) => i !== activeIndex && item.el === child)) return showToast('子元素已在选择列表中');
     items[activeIndex] = { ...capture(child), note: curr.note, forward };
     hovered = null;
-    render();
+    render({ focusEditor: inlineEditorOpen });
   }
-  function updateHint() {
-    if (!items.length) collapsed = false;
-    const showHint = !items.length || collapsed;
-    hint.style.display = showHint ? 'flex' : 'none';
-    hintCopy.textContent = items.length ? `已选 ${items.length} 个 · 双击极速复制` : '点击选择 · 双击极速复制 · Shift 多选';
-    reopenBtn.style.display = items.length ? 'grid' : 'none';
-    panel.hidden = !items.length || collapsed;
+
+  function saveUndo(message) {
+    if (!items.length) return;
+    undoState = {
+      items: items.map((item) => ({ ...item, forward: [...(item.forward || [])] })),
+      activeIndex
+    };
+    showToast(message, {
+      actionText: '撤销',
+      duration: 4500,
+      onAction: () => {
+        if (!undoState) return;
+        items = undoState.items;
+        activeIndex = undoState.activeIndex;
+        undoState = null;
+        inlineEditorOpen = activeIndex >= 0;
+        render({ focusEditor: inlineEditorOpen });
+      }
+    });
   }
-  function updateNoteMeta() {
+
+  function closeInlineEditor() {
+    if (!inlineEditorOpen) return;
+    inlineEditorOpen = false;
+    if (shadow.activeElement instanceof HTMLElement) shadow.activeElement.blur();
+    updateInlineEditor();
+    scheduleDraw();
+  }
+
+  function focusInlineNote() {
+    if (!inlineEditorOpen || inlineEditor.hidden) return;
+    try {
+      note.focus({ preventScroll: true });
+      const end = note.value.length;
+      note.setSelectionRange(end, end);
+    } catch (_) {}
+  }
+
+  function updateDock() {
+    const hasItems = items.length > 0;
+    dock.classList.toggle('paused', paused);
+    dockHint.hidden = hasItems && !paused;
+    if (paused) {
+      dockHint.textContent = '已暂停拾取 · 可正常点击页面';
+      dockHint.classList.add('warn');
+      dockHint.hidden = false;
+    } else if (!hasItems) {
+      dockHint.textContent = multiMode ? '点击选元素 · 双击复制 · 拖动可移位' : '点击单选 · Shift 多选 · 双击复制';
+      dockHint.classList.remove('warn');
+    }
+
+    chipStrip.hidden = !hasItems || paused;
+    chipStrip.replaceChildren();
+    if (hasItems && !paused) {
+      items.forEach((item, index) => {
+        const done = !!item.note?.trim();
+        const chip = $('button', `task-chip${index === activeIndex ? ' active' : ''}${done ? ' done' : ''}`);
+        chip.type = 'button';
+        const label = item.name || item.text || item.tag;
+        const preview = done ? item.note.trim().replace(/\s+/g, ' ').slice(0, 40) : '待填写修改要求';
+        chip.title = `#${index + 1} ${item.role} · ${label}（${preview}）`;
+        chip.append($('span', 'dot'), document.createTextNode(`#${index + 1}`));
+        chip.addEventListener('click', () => focusTask(index, { openEditor: true }));
+        chipStrip.append(chip);
+      });
+    }
+
+    pauseBtn.classList.toggle('warn', paused);
+    pauseBtn.title = paused ? '恢复元素拾取' : '暂停拾取，临时正常操作网页（打开菜单/弹窗等）';
+    pauseBtn.replaceChildren(svg(paused ? 'play' : 'pause', 12), document.createTextNode(paused ? '继续' : '暂停'));
+
+    modeBtn.hidden = paused;
+    modeBtn.classList.toggle('active', multiMode);
+    modeBtn.title = multiMode ? '连选模式：点击新元素直接追加（点击切换为单选）' : '单选模式：点击新元素替换当前选择（Shift+点击仍可多选）';
+    modeBtn.textContent = multiMode ? '连选' : '单选';
+
+    drawerBtn.hidden = !hasItems;
+    drawerBtn.classList.toggle('active', drawerOpen);
+    drawerBtn.title = '展开或收起完整任务清单（调整顺序 / 删除 / 查看全部）';
+    drawerBtn.replaceChildren(svg('list', 12), document.createTextNode(`清单 ${items.length}`));
+
+    visualBtn.hidden = !hasItems;
+    copyBtn.hidden = !hasItems;
+    clearBtn.hidden = !hasItems;
+    updateCopyLabel();
+    applyDockPosition();
+  }
+
+  function updateChipNote(index) {
+    const chip = chipStrip.children[index];
+    if (!chip || !items[index]) return;
+    const item = items[index];
+    const done = !!item.note?.trim();
+    chip.classList.toggle('done', done);
+    const label = item.name || item.text || item.tag;
+    const preview = done ? item.note.trim().replace(/\s+/g, ' ').slice(0, 40) : '待填写修改要求';
+    chip.title = `#${index + 1} ${item.role} · ${label}（${preview}）`;
+  }
+
+  function updateCopyLabel() {
+    if (copyingVisual) return;
+    copyBtn.replaceChildren(svg('copy', 13), document.createTextNode(items.length > 1 ? `复制 ${items.length}` : '复制'));
+  }
+
+  function updateDrawer() {
+    if (!items.length) drawerOpen = false;
+    drawer.hidden = !drawerOpen;
+    drawerBtn.classList.toggle('active', drawerOpen);
+    count.textContent = `${items.length} / ${MAX_ITEMS} · 已写 ${items.filter((i) => i.note?.trim()).length}`;
+    if (drawerOpen) positionDrawer();
+  }
+
+  function positionDrawer() {
+    if (drawer.hidden) return;
+    const dr = dock.getBoundingClientRect();
+    const w = Math.min(352, innerWidth - 16);
+    const left = Math.max(8, Math.min(innerWidth - w - 8, dr.left + dr.width / 2 - w / 2));
+    drawer.style.left = `${left}px`;
+    const spaceBelow = innerHeight - dr.bottom - 16;
+    const spaceAbove = dr.top - 16;
+    if (spaceBelow >= 220 || spaceBelow >= spaceAbove) {
+      drawer.style.top = `${Math.min(innerHeight - 60, dr.bottom + 8)}px`;
+      drawer.style.bottom = 'auto';
+      drawer.style.maxHeight = `${Math.max(180, Math.min(460, spaceBelow))}px`;
+    } else {
+      drawer.style.top = 'auto';
+      drawer.style.bottom = `${Math.max(8, innerHeight - dr.top + 8)}px`;
+      drawer.style.maxHeight = `${Math.max(180, Math.min(460, spaceAbove))}px`;
+    }
+  }
+
+  function updateInlineMeta() {
     const curr = currentItem();
-    noteMeta.textContent = curr ? `${(curr.note || '').length} / ${note.maxLength} · 可选` : '可选';
+    if (!curr) return;
+    const label = curr.name || curr.text || curr.tag;
+    ieNum.textContent = `#${activeIndex + 1}`;
+    ieTitle.textContent = `${curr.role} · ${label}`;
+    ieSelector.textContent = curr.selector.short;
+    ieSelector.title = curr.selector.full || curr.selector.short;
+    const len = (curr.note || '').length;
+    ieHint.textContent = len ? `${len}/${note.maxLength} · Enter 完成` : 'Enter 完成 · Esc 收起';
+    const el = resolveItemElement(curr);
+    ieUpBtn.disabled = !el || !usableParent(el);
+    ieDownBtn.disabled = !curr.forward?.length;
   }
+
+  function updateInlineEditor() {
+    const curr = currentItem();
+    if (!curr || !inlineEditorOpen || paused) {
+      inlineEditor.hidden = true;
+      return;
+    }
+    inlineEditor.hidden = false;
+    updateInlineMeta();
+    if (note.value !== (curr.note || '')) note.value = curr.note || '';
+    syncNoteHeight();
+    positionInlineEditor();
+  }
+
+  function positionInlineEditor() {
+    if (inlineEditor.hidden) return;
+    const curr = currentItem();
+    const el = curr ? resolveItemElement(curr) : null;
+    const r = el ? viewportRect(el) : null;
+    if (!r) {
+      inlineEditor.hidden = true;
+      if (shadow.activeElement === note) note.blur();
+      return;
+    }
+    const w = inlineEditor.offsetWidth || Math.min(300, innerWidth - 16);
+    const h = inlineEditor.offsetHeight || 130;
+    const dr = dock.getBoundingClientRect();
+    const overlapsDock = (x, y) => !(x + w + 6 < dr.left || x > dr.right + 6 || y + h + 6 < dr.top || y > dr.bottom + 6);
+
+    const candidates = [
+      { left: r.left, top: r.bottom + 8 },
+      { left: r.left, top: r.top - h - 8 },
+      { left: r.right + 8, top: r.top },
+      { left: r.left - w - 8, top: r.top }
+    ];
+    let chosen = null;
+    for (const c of candidates) {
+      const clampedLeft = Math.max(8, Math.min(innerWidth - w - 8, c.left));
+      const clampedTop = Math.max(8, Math.min(innerHeight - h - 8, c.top));
+      const overlapsTarget = !(clampedLeft + w <= r.left + 2 || clampedLeft >= r.right - 2 || clampedTop + h <= r.top + 2 || clampedTop >= r.bottom - 2);
+      if (!overlapsTarget && !overlapsDock(clampedLeft, clampedTop)) {
+        chosen = { left: clampedLeft, top: clampedTop };
+        break;
+      }
+    }
+    if (!chosen) {
+      const fallbackTop = r.bottom + 8 + h <= innerHeight - 8 ? r.bottom + 8
+        : r.top - h - 8 >= 8 ? r.top - h - 8
+        : Math.max(8, innerHeight - h - 12);
+      chosen = {
+        left: Math.max(8, Math.min(innerWidth - w - 8, r.left)),
+        top: Math.max(8, Math.min(innerHeight - h - 8, fallbackTop))
+      };
+    }
+    inlineEditor.style.left = `${chosen.left}px`;
+    inlineEditor.style.top = `${chosen.top}px`;
+  }
+
   function updateRowNote(index) {
-    count.textContent = `${items.length} / ${MAX_ITEMS} · 已写 ${items.filter(item => item.note?.trim()).length}`;
-    const preview = selectedList.children[index]?.querySelector('.selection-note');
+    count.textContent = `${items.length} / ${MAX_ITEMS} · 已写 ${items.filter((i) => i.note?.trim()).length}`;
+    const row = selectedList.children[index];
+    const preview = row?.querySelector('.selection-note');
     if (!preview) return;
     const value = (items[index]?.note || '').replace(/\s+/g, ' ').trim();
     preview.textContent = value ? `✓ ${value.slice(0, 70)}` : '○ 待填写修改要求';
     preview.classList.toggle('empty', !value);
     preview.title = value || '尚未填写';
-    selectedList.children[index]?.querySelector('.selection-number')?.classList.toggle('done', !!value);
+    row.querySelector('.selection-number')?.classList.toggle('done', !!value);
   }
-  function updateCopyLabel() {
-    copyBtn.replaceChildren(svg('copy', 15), document.createTextNode(items.length > 1 ? `复制 ${items.length} 项给 AI` : '复制给 AI'));
-  }
+
   function moveTask(index, direction) {
     const dest = index + direction;
     if (dest < 0 || dest >= items.length) return;
@@ -643,83 +1208,97 @@
     activeIndex = items.indexOf(selected);
     render();
   }
+
   function removeTask(index) {
     const selected = currentItem();
     const removed = items[index];
+    if (removed?.note?.trim()) saveUndo(`已移除 #${index + 1}`);
     items.splice(index, 1);
-    activeIndex = removed === selected ? Math.min(index, items.length - 1) : items.indexOf(selected);
-    render();
+    if (removed === selected) {
+      activeIndex = Math.min(index, items.length - 1);
+      if (!items.length) inlineEditorOpen = false;
+    } else {
+      activeIndex = items.indexOf(selected);
+    }
+    render({ focusEditor: inlineEditorOpen });
   }
-  function render() {
+
+  function render({ focusEditor = false } = {}) {
     if (disposed) return;
     if (items.length && (activeIndex < 0 || activeIndex >= items.length)) activeIndex = items.length - 1;
-    if (!items.length) activeIndex = -1;
-    updateHint();
-    count.textContent = `${items.length} / ${MAX_ITEMS} · 已写 ${items.filter(item => item.note?.trim()).length}`;
-    const curr = currentItem();
-    upBtn.disabled = !curr || !usableParent(curr.el);
-    downBtn.disabled = !curr?.forward?.length;
-    noteTitle.textContent = items.length > 1 ? `元素 ${activeIndex + 1} 的修改要求` : '修改要求';
-    note.setAttribute('aria-label', items.length > 1 ? `元素 ${activeIndex + 1} 的修改要求` : '当前元素的修改要求');
-    note.value = curr?.note || '';
-    updateNoteMeta();
+    if (!items.length) {
+      activeIndex = -1;
+      inlineEditorOpen = false;
+      drawerOpen = false;
+    }
+
+    updateDock();
+    updateDrawer();
     clearTimeout(feedbackTimer);
-    updateCopyLabel();
+
     selectedList.replaceChildren();
     items.forEach((item, index) => {
       const row = $('div', `selection-row${index === activeIndex ? ' active' : ''}`);
       const num = $('div', 'selection-number', index + 1);
       const detail = $('button', 'selection-target');
       detail.type = 'button';
-      detail.title = '跳转到此元素并编辑对应的修改要求';
+      detail.title = '跳转到此元素并打开就地编辑';
       detail.setAttribute('aria-pressed', String(index === activeIndex));
-      detail.append($('div', 'selection-title', `${item.role} · ${item.name || item.text || item.tag}`),
-        $('div', 'selection-selector', item.selector.short), $('div', 'selection-note'));
-      detail.addEventListener('click', () => focusTask(index));
+      detail.append(
+        $('div', 'selection-title', `${item.role} · ${item.name || item.text || item.tag}`),
+        $('div', 'selection-selector', item.selector.short),
+        $('div', 'selection-note')
+      );
+      detail.addEventListener('click', () => focusTask(index, { openEditor: true }));
+
       const actions = $('div', 'selection-actions');
-      const moveUp = iconButton('up', `上移第 ${index + 1} 项任务`, () => moveTask(index, -1));
-      moveUp.classList.add('order-up');
-      moveUp.disabled = index === 0;
-      const moveDown = iconButton('down', `下移第 ${index + 1} 项任务`, () => moveTask(index, 1));
-      moveDown.classList.add('order-down');
-      moveDown.disabled = index === items.length - 1;
-      const remove = iconButton('cross', `移除第 ${index + 1} 个元素及其备注`, () => removeTask(index));
-      remove.classList.add('remove');
-      const locate = iconButton('locate', `跳转定位第 ${index + 1} 项元素`, () => focusTask(index));
+      const locate = iconButton('locate', `跳转定位第 ${index + 1} 项元素`, () => focusTask(index, { openEditor: true }), 14);
       locate.classList.add('locate');
+      const moveUp = iconButton('up', `上移第 ${index + 1} 项任务`, () => moveTask(index, -1), 14);
+      moveUp.disabled = index === 0;
+      const moveDown = iconButton('down', `下移第 ${index + 1} 项任务`, () => moveTask(index, 1), 14);
+      moveDown.disabled = index === items.length - 1;
+      const remove = iconButton('cross', `移除第 ${index + 1} 个元素及其备注`, () => removeTask(index), 14);
       actions.append(locate, moveUp, moveDown, remove);
+
       row.append(num, detail, actions);
       selectedList.append(row);
       updateRowNote(index);
     });
+
     callouts.forEach((box) => box.remove());
     callouts.length = 0;
     selectedBoxes.forEach((box) => box.remove());
     selectedBoxes.length = 0;
+
     items.forEach((item, i) => {
       const box = $('div', `outline selected${i === activeIndex ? ' active' : ''}`);
       const tag = $('div', 'outline-tag', `${i + 1} · ${item.tag}`);
       box.append(tag);
       marksLayer.append(box);
       selectedBoxes.push(box);
+
       const callout = $('div', 'ec-callout');
       marksLayer.append(callout);
       callouts.push(callout);
     });
-    scheduleDraw();
+
+    updateInlineEditor();
+    draw();
+    if (focusEditor) focusInlineNote();
   }
-  // Navigation is opt-in: selecting a task row moves the page to its DOM node,
-  // while normal Shift-picking never unexpectedly scrolls the user's page.
-  function focusTask(index) {
+
+  function focusTask(index, { openEditor = true } = {}) {
     const item = items[index];
     if (!item) return;
     activeIndex = index;
-    collapsed = false;
-    render();
-    if (!item.el?.isConnected) return showToast('网页内容已变化，此元素已失效');
+    if (openEditor) inlineEditorOpen = true;
+    const el = resolveItemElement(item);
+    render({ focusEditor: false });
+    if (!el) return showToast('网页内容已变化，此元素已失效');
     try {
-      item.el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
-      let w = item.el.ownerDocument.defaultView;
+      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
+      let w = el.ownerDocument.defaultView;
       let depth = 0;
       while (w && w !== window && depth++ < 8) {
         const host = w.frameElement;
@@ -727,79 +1306,103 @@
         host.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
         w = host.ownerDocument.defaultView;
       }
-    } catch (_) { item.el.scrollIntoView(); }
+    } catch (_) { el.scrollIntoView(); }
     clearTimeout(locateTimer);
     locateTimer = setTimeout(() => {
-      scheduleDraw();
+      updateInlineEditor();
+      draw();
+      if (openEditor) focusInlineNote();
       selectedBoxes[index]?.classList.add('locate-pulse');
       setTimeout(() => selectedBoxes[index]?.classList.remove('locate-pulse'), 1550);
-    }, 340);
+    }, 320);
   }
+
   function scheduleDraw() {
     if (!frame && !disposed) frame = requestAnimationFrame(draw);
   }
   function positionBox(box, el) {
     if (!el || !el.isConnected) { box.style.display = 'none'; return; }
     const r = viewportRect(el);
-    if (!r) {
-      box.style.display = 'none'; return;
-    }
+    if (!r) { box.style.display = 'none'; return; }
     box.style.display = 'block';
     box.style.left = `${r.left}px`;
     box.style.top = `${r.top}px`;
-    box.style.width = `${r.right-r.left}px`;
-    box.style.height = `${r.bottom-r.top}px`;
+    box.style.width = `${r.right - r.left}px`;
+    box.style.height = `${r.bottom - r.top}px`;
   }
   function draw() {
     frame = 0;
     if (disposed) return;
-    positionBox(hoverBox, hovered);
-    hoverBox.style.visibility = hovered && !items.some((x) => x.el === hovered) ? 'visible' : 'hidden';
+    positionBox(hoverBox, paused ? null : hovered);
+    hoverBox.style.visibility = !paused && hovered && !items.some((x) => x.el === hovered) ? 'visible' : 'hidden';
+
     const placed = [];
     for (let i = 0; i < selectedBoxes.length; i++) {
-      positionBox(selectedBoxes[i], items[i]?.el);
+      const el = resolveItemElement(items[i]);
+      positionBox(selectedBoxes[i], el);
       const badge = callouts[i];
       if (!badge) continue;
-      const r = viewportRect(items[i]?.el);
-      if (!visualPreviewOn || !r) { badge.style.display = 'none'; continue; }
+      const r = el ? viewportRect(el) : null;
+      // Hide callout for the active item while its inline editor is open right next to it.
+      if (!visualPreviewOn || !r || (inlineEditorOpen && !paused && i === activeIndex)) {
+        badge.style.display = 'none';
+        continue;
+      }
       const value = (items[i].note || '').trim().replace(/\s+/g, ' ');
       badge.className = `ec-callout${value ? '' : ' empty'}${i === activeIndex ? ' active' : ''}`;
-      badge.replaceChildren($('span', 'num', `#${i+1}`), $('span', 'preview', value ? `✓ ${value.slice(0, 90)}` : '○ 待填写'));
-      badge.title = value ? `任务 ${i+1}: ${value}` : `任务 ${i+1}: 尚未填写修改要求`;
+      badge.replaceChildren($('span', 'num', `#${i + 1}`), $('span', 'preview', value ? `✓ ${value.slice(0, 75)}` : '○ 点击元素编辑'));
+      badge.title = value ? `任务 ${i + 1}: ${value}` : `任务 ${i + 1}: 尚未填写修改要求`;
       badge.style.display = 'flex';
-      // Read the badge dimensions after content and class have been updated.
-      const width = Math.max(112, Math.min(275, badge.getBoundingClientRect().width || 185));
-      const height = badge.getBoundingClientRect().height || 32;
+
+      const width = Math.max(96, Math.min(260, badge.getBoundingClientRect().width || 165));
+      const height = badge.getBoundingClientRect().height || 28;
       const candidateLefts = [r.left, r.right + 8, r.left, r.left - width - 8];
       const candidateTops = [r.bottom + 6, r.top, r.top - height - 6, r.top];
       let chosen = null;
-      for (let k=0; k<candidateLefts.length && !chosen; k++) {
+      for (let k = 0; k < candidateLefts.length && !chosen; k++) {
         const left = Math.max(6, Math.min(innerWidth - width - 6, candidateLefts[k]));
         const top = Math.max(6, Math.min(innerHeight - height - 6, candidateTops[k]));
-        const bounds = { l:left, t:top, r:left+width, b:top+height };
-        if (placed.every(b=>bounds.r+5 < b.l || bounds.l > b.r+5 || bounds.b+5 < b.t || bounds.t > b.b+5)) chosen=bounds;
+        const bounds = { l: left, t: top, r: left + width, b: top + height };
+        if (placed.every((b) => bounds.r + 5 < b.l || bounds.l > b.r + 5 || bounds.b + 5 < b.t || bounds.t > b.b + 5)) chosen = bounds;
       }
-      if (!chosen) { // Dense areas: a compact numbered status is better than overlapping labels.
+      if (!chosen) {
         badge.querySelector('.preview').style.display = 'none';
-        const w = Math.min(75, badge.getBoundingClientRect().width);
-        const left = Math.max(6, Math.min(innerWidth - w - 6, r.left));
-        const top = Math.max(6, Math.min(innerHeight - 28, r.bottom + 6 + i * 28));
-        chosen = {l:left,t:top,r:left+w,b:top+28};
+        const w = Math.min(68, Math.max(36, badge.getBoundingClientRect().width));
+        const col = i % 4;
+        const row = Math.floor(i / 4);
+        const left = Math.max(6, Math.min(innerWidth - w - 6, r.left + col * (w + 6)));
+        const top = Math.max(6, Math.min(innerHeight - 28 - row * 30, r.bottom + 6));
+        chosen = { l: left, t: top, r: left + w, b: top + 28 };
       }
       badge.style.left = `${chosen.l}px`;
       badge.style.top = `${chosen.t}px`;
       placed.push(chosen);
     }
+
+    if (inlineEditorOpen && !paused && currentItem()) {
+      inlineEditor.hidden = false;
+      positionInlineEditor();
+    } else {
+      inlineEditor.hidden = true;
+    }
+    if (drawerOpen) positionDrawer();
   }
+
   const isPanelEvent = (event) => event.composedPath().includes(rootHost);
   function targetFrom(event) {
     if (isPanelEvent(event)) return null;
-    // composedPath returns nodes inside open shadow roots, while event.target may be retargeted.
-    const element = event.composedPath().find((node) => node && node.nodeType === 1 && node !== rootHost && !rootHost.contains(node));
-    return element || null;
+    let element = event.composedPath().find((node) => node && node.nodeType === 1 && node !== rootHost && !rootHost.contains(node));
+    if (!element) return null;
+    // Snap inner SVG drawing primitives up to their <svg> container so icon picks need fewer ↑ steps.
+    if (SVG_CHILD_TAGS.has(element.localName)) {
+      const ownerSvg = element.closest('svg');
+      if (ownerSvg && !isChartSVG(ownerSvg)) element = ownerSvg;
+    }
+    return element;
   }
+
   function onHover(event) {
-    if (disposed) return;
+    if (disposed || paused) return;
     const el = targetFrom(event);
     if (hovered === el) return;
     hovered = el;
@@ -807,58 +1410,81 @@
     scheduleDraw();
   }
   function onPress(event) {
-    if (disposed || isPanelEvent(event) || event.button !== 0) return;
+    if (disposed || paused || isPanelEvent(event) || event.button !== 0) return;
     const el = targetFrom(event);
     if (!el) return;
-    // Stop page handlers (React/Vue included), so selection never triggers navigation or submits forms.
     event.preventDefault();
     event.stopImmediatePropagation();
   }
   function onClick(event) {
-    if (disposed || isPanelEvent(event) || event.button !== 0) return;
+    if (disposed || paused || isPanelEvent(event) || event.button !== 0) return;
     const el = targetFrom(event);
     if (!el) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    // Pointer suppression preserves focus, so explicitly leave the note editor.
-    if (shadow.activeElement instanceof HTMLElement) shadow.activeElement.blur();
+
     const existing = items.findIndex((x) => x.el === el);
-    if (event.shiftKey) {
-      if (existing >= 0) {
+    if (existing >= 0) {
+      if (event.shiftKey) {
         removeTask(existing);
         return;
-      } else if (items.length >= MAX_ITEMS) return showToast(`最多选择 ${MAX_ITEMS} 个元素`);
-      else { items.push(capture(el)); activeIndex = items.length - 1; }
+      }
+      // Clicking an already-selected element opens/focuses its inline note editor.
+      activeIndex = existing;
+      inlineEditorOpen = true;
+      render({ focusEditor: true });
+      return;
+    }
+
+    const shouldAppend = multiMode || event.shiftKey || items.length === 0;
+    if (shouldAppend) {
+      if (items.length >= MAX_ITEMS) return showToast(`最多选择 ${MAX_ITEMS} 个元素`);
+      items.push(capture(el));
+      activeIndex = items.length - 1;
     } else {
-      items = [existing >= 0 ? items[existing] : capture(el)];
+      if (items.length > 1 || items.some((i) => i.note?.trim())) saveUndo('已替换选中元素');
+      items = [capture(el)];
       activeIndex = 0;
     }
-    render();
+    inlineEditorOpen = true;
+    render({ focusEditor: true });
   }
   function onDoubleClick(event) {
-    if (disposed || isPanelEvent(event) || event.button !== 0) return;
+    if (disposed || paused || isPanelEvent(event) || event.button !== 0) return;
     const el = targetFrom(event);
     if (!el) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     if (!items.some((item) => item.el === el)) {
-      items = [capture(el)];
-      activeIndex = 0;
+      if (!items.length || !multiMode) {
+        items = [capture(el)];
+        activeIndex = 0;
+      } else if (items.length < MAX_ITEMS) {
+        items.push(capture(el));
+        activeIndex = items.length - 1;
+      }
       render();
     }
-    // User gesture: immediately copies the same full, privacy-filtered Prompt.
     void copyToClipboard();
   }
   function onKeyDown(event) {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopImmediatePropagation();
+      if (inlineEditorOpen) {
+        closeInlineEditor();
+        return;
+      }
+      if (drawerOpen) {
+        drawerOpen = false;
+        updateDrawer();
+        return;
+      }
       destroy();
       return;
     }
-    if (!items.length || !['ArrowUp', 'ArrowDown'].includes(event.key) || isPanelEvent(event)) return;
+    if (paused || !items.length || !['ArrowUp', 'ArrowDown'].includes(event.key) || isPanelEvent(event)) return;
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    // Never steal navigation keys while the user is editing an instruction or a form.
     const fromEditable = event.composedPath().some((node) =>
       node && node.nodeType === 1 && (node.matches('textarea,input,select,[contenteditable=""],[contenteditable="true"]') || node.isContentEditable));
     if (fromEditable) return;
@@ -867,13 +1493,12 @@
     if (event.key === 'ArrowUp') navigateParent();
     else navigateChild();
   }
-  // Suppress context that restates the selected text without adding a usable clue.
+
   const addsMeaningfulContext = (item) => {
     const nearby = item.context || '';
     const own = item.text || item.name || '';
     if (!nearby || nearby === own) return false;
     if (!own) return true;
-    // If the parent's text is almost entirely the same string, omit the field.
     if (nearby.includes(own) && nearby.replace(own, '').trim().length < 18) return false;
     return true;
   };
@@ -888,13 +1513,14 @@
     if (items.length > 1) lines.push('以下任务按照列表顺序排列，每项修改要求只对应其目标元素。');
     if (visualCount) lines.push(`视觉附件: 请另行粘贴 ${visualCount} 个任务的编号截图；图片与文字需分别复制。`);
     items.forEach((item, i) => {
+      const el = resolveItemElement(item) || item.el;
       lines.push('', items.length > 1 ? `[任务 ${i + 1} / ${items.length}]` : '[元素 1]', `类型: ${item.role} (${item.tag})`);
       if (item.name && item.name !== item.text) lines.push(`可访问名称: ${item.name}`);
       if (item.text) lines.push(`文字: ${item.text}`);
       lines.push(`CSS Selector: ${item.selector.short}`);
       if (item.selector.full && item.selector.full !== item.selector.short) lines.push(`完整定位路径: ${item.selector.full}`);
       if (item.selector.strategy) lines.push(`选择器类型: ${item.selector.strategy}`);
-      if (item.el.id && isGeneratedIdentifier(item.el.id)) lines.push('动态标识提示: 已避开可能随刷新变化的 ID；请结合所在区域重新定位。');
+      if (el?.id && isGeneratedIdentifier(el.id)) lines.push('动态标识提示: 已避开可能随刷新变化的 ID；请结合所在区域重新定位。');
       if (item.region) lines.push(`所属区域: ${item.region}`);
       if (item.breadcrumb) lines.push(`DOM 层级: ${item.breadcrumb}`);
       if (item.attrs) lines.push(`关键属性: ${item.attrs}`);
@@ -908,284 +1534,376 @@
     });
     return lines.join('\n');
   }
-  // Map an element's client rectangle through same-origin iframe boundaries into
-  // the top-level visible tab coordinate system; clip to frame viewports.
+
+  // Map an element's client rectangle through overflow containers & same-origin iframes.
   function viewportRect(el) {
     if (!el?.isConnected) return null;
-    let w = el.ownerDocument?.defaultView;
+    const doc = el.ownerDocument;
+    const w = doc?.defaultView;
     if (!w) return null;
     const rect = el.getBoundingClientRect();
     let r = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+
+    // Clip against scrollable/overflow-clipping ancestors when element is not fixed.
+    try {
+      const selfPos = w.getComputedStyle(el).position;
+      if (selfPos !== 'fixed') {
+        let parent = composedParent(el);
+        for (let d = 0; parent && d < 25; d++, parent = composedParent(parent)) {
+          if (parent === doc.documentElement || parent === doc.body) break;
+          if (parent.ownerDocument !== doc) break;
+          const cs = w.getComputedStyle(parent);
+          if (cs.display !== 'contents' && cs.display !== 'inline') {
+            const ov = `${cs.overflowX} ${cs.overflowY}`;
+            if (/hidden|clip|scroll|auto/.test(ov)) {
+              const pr = parent.getBoundingClientRect();
+              r.left = Math.max(r.left, pr.left);
+              r.top = Math.max(r.top, pr.top);
+              r.right = Math.min(r.right, pr.right);
+              r.bottom = Math.min(r.bottom, pr.bottom);
+            }
+          }
+          if (cs.position === 'fixed') break;
+        }
+      }
+    } catch (_) {}
+
+    let curWin = w;
     let steps = 0;
     try {
-      while (w && w !== window && steps++ < 8) {
-        const frame = w.frameElement;
-        if (!frame) return null;
-        const f = frame.getBoundingClientRect();
-        const xScale = f.width / (frame.offsetWidth || f.width || 1);
-        const yScale = f.height / (frame.offsetHeight || f.height || 1);
+      while (curWin && curWin !== window && steps++ < 8) {
+        const frameEl = curWin.frameElement;
+        if (!frameEl) return null;
+        const f = frameEl.getBoundingClientRect();
+        const xScale = f.width / (frameEl.offsetWidth || frameEl.width || 1);
+        const yScale = f.height / (frameEl.offsetHeight || frameEl.height || 1);
         r = {
-          left: f.left + frame.clientLeft*xScale + r.left*xScale,
-          top: f.top + frame.clientTop*yScale + r.top*yScale,
-          right: f.left + frame.clientLeft*xScale + r.right*xScale,
-          bottom: f.top + frame.clientTop*yScale + r.bottom*yScale
+          left: f.left + frameEl.clientLeft * xScale + r.left * xScale,
+          top: f.top + frameEl.clientTop * yScale + r.top * yScale,
+          right: f.left + frameEl.clientLeft * xScale + r.right * xScale,
+          bottom: f.top + frameEl.clientTop * yScale + r.bottom * yScale
         };
         r.left = Math.max(r.left, f.left); r.right = Math.min(r.right, f.right);
         r.top = Math.max(r.top, f.top); r.bottom = Math.min(r.bottom, f.bottom);
-        w = frame.ownerDocument.defaultView;
+        curWin = frameEl.ownerDocument.defaultView;
       }
     } catch { return null; }
-    r.left = Math.max(0,r.left); r.top = Math.max(0,r.top);
-    r.right = Math.min(innerWidth,r.right); r.bottom = Math.min(innerHeight,r.bottom);
+
+    r.left = Math.max(0, r.left); r.top = Math.max(0, r.top);
+    r.right = Math.min(innerWidth, r.right); r.bottom = Math.min(innerHeight, r.bottom);
     if (r.right <= r.left || r.bottom <= r.top) return null;
     return r;
   }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   async function captureTabImage() {
-    // The overlay must be invisible to the compositor before capture. No
-    // scrolling, scrolling restoration, or saving images to disk.
     const oldVisibility = rootHost.style.getPropertyValue('visibility');
     const oldPriority = rootHost.style.getPropertyPriority('visibility');
     rootHost.style.setProperty('visibility', 'hidden', 'important');
     try {
+      const waitMs = CAPTURE_MIN_INTERVAL_MS - (Date.now() - lastCaptureAt);
+      if (waitMs > 0) await sleep(waitMs);
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      return await new Promise((resolve, reject) => {
+      const requestOnce = () => new Promise((resolve, reject) => {
         chrome.runtime.sendMessage({ type: 'ELEMENTCOPY_LITE_CAPTURE' }, (answer) => {
           const error = chrome.runtime.lastError;
           if (error || !answer?.ok || !answer.dataUrl) reject(new Error(error?.message || answer?.error || '无法获取截图'));
           else resolve(answer.dataUrl);
         });
       });
-    } finally { if (oldVisibility) rootHost.style.setProperty('visibility', oldVisibility, oldPriority); else rootHost.style.removeProperty('visibility'); }
+      try {
+        lastCaptureAt = Date.now();
+        return await requestOnce();
+      } catch (err) {
+        if (/quota|MAX_CAPTURE|rate/i.test(String(err?.message || ''))) {
+          await sleep(750);
+          lastCaptureAt = Date.now();
+          return await requestOnce();
+        }
+        throw err;
+      }
+    } finally {
+      if (oldVisibility) rootHost.style.setProperty('visibility', oldVisibility, oldPriority);
+      else rootHost.style.removeProperty('visibility');
+    }
   }
-  // Never write text/plain in the SAME clipboard item as image/png.
-  // Common AI chat inputs pick text/plain and silently discard the picture.
-  // Instead, the picture itself embeds numbered tasks, selectors, and notes.
-  // Per-target screenshots are captured while the target is centered in view.
-  // The original scroll positions of scrollable ancestors, including nested
-  // containers and same-origin frames, are restored in the finally block.
+
   function saveScrollPositions() {
     const entries = [], seen = new Set();
     const save = (target) => {
       if (!target || seen.has(target)) return;
       seen.add(target);
-      if (target.scrollTop != null) entries.push({ target, top:target.scrollTop, left:target.scrollLeft });
+      if (target.scrollTop != null) {
+        entries.push({
+          target,
+          top: target.scrollTop,
+          left: target.scrollLeft,
+          scrollBehavior: target.style ? target.style.scrollBehavior : ''
+        });
+      }
     };
-    for (const {el} of items) {
-      let current = el, steps=0;
-      while (current && steps++<70) {
+    for (const item of items) {
+      let current = resolveItemElement(item) || item.el, steps = 0;
+      while (current && steps++ < 70) {
         save(current);
         const doc = current.ownerDocument;
         if (current === doc.documentElement) {
           save(doc.scrollingElement); save(doc.body);
           const owner = doc.defaultView;
-          try { current = owner && owner !== window ? owner.frameElement : null; } catch { current=null; }
+          try { current = owner && owner !== window ? owner.frameElement : null; } catch { current = null; }
         } else current = composedParent(current) || doc.documentElement;
       }
     }
     save(document.scrollingElement); save(document.body);
-    return () => {
-      for (const {target,top,left} of entries.reverse()) {
-        try { target.scrollTop=top;target.scrollLeft=left; } catch (_) { }
+    return {
+      disableSmooth: () => {
+        for (const { target } of entries) {
+          try { if (target.style) target.style.scrollBehavior = 'auto'; } catch (_) {}
+        }
+      },
+      restore: () => {
+        for (const { target, top, left } of entries.slice().reverse()) {
+          try { target.scrollTop = top; target.scrollLeft = left; } catch (_) {}
+        }
+        for (const { target, scrollBehavior } of entries) {
+          try { if (target.style) target.style.scrollBehavior = scrollBehavior; } catch (_) {}
+        }
+        scheduleDraw();
       }
-      scheduleDraw();
     };
   }
-  const afterPaint = () => new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-  async function screenshotTasks() {
-    const result=[];
-    const restore=saveScrollPositions();
-    // Turn off smooth scrolling temporarily so scrollIntoView settles before
-    // capture and the former viewport can be restored without animation.
-    const scrollStyles=[];
-    const changeStyle=(doc)=>{
-      const element=doc.documentElement;
-      if (!element || scrollStyles.some(x=>x.el===element)) return;
-      scrollStyles.push({el:element,value:element.style.scrollBehavior});
-      element.style.scrollBehavior='auto';
+
+  const afterPaint = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  async function screenshotTasks(onProgress) {
+    const result = [];
+    const scrollState = saveScrollPositions();
+    const scrollStyles = [];
+    const changeStyle = (doc) => {
+      const element = doc.documentElement;
+      if (!element || scrollStyles.some((x) => x.el === element)) return;
+      scrollStyles.push({ el: element, value: element.style.scrollBehavior });
+      element.style.scrollBehavior = 'auto';
     };
-    const wasVisible=rootHost.style.getPropertyValue('visibility');
-    const wasPriority=rootHost.style.getPropertyPriority('visibility');
-    rootHost.style.setProperty('visibility','hidden','important');
+    const wasVisible = rootHost.style.getPropertyValue('visibility');
+    const wasPriority = rootHost.style.getPropertyPriority('visibility');
+    rootHost.style.setProperty('visibility', 'hidden', 'important');
     try {
+      scrollState.disableSmooth();
       changeStyle(document);
-      for(let i=0; i<items.length; i++) {
-        const item=items[i];
-        if (!item.el?.isConnected || sensitiveField(item.el) || hasSensitiveDescendants(item.el)) {
-          result.push({order:i+1,item,reason:'元素失效或包含敏感内容，未截取'});continue;
+      for (let i = 0; i < items.length; i++) {
+        onProgress?.(i + 1, items.length);
+        const item = items[i];
+        const el = resolveItemElement(item);
+        if (!el || sensitiveField(el) || hasSensitiveDescendants(el)) {
+          result.push({ order: i + 1, item, reason: '元素失效或包含敏感内容，未截取' });
+          continue;
         }
         try {
-          changeStyle(item.el.ownerDocument);
-          item.el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
-          let w=item.el.ownerDocument.defaultView, depth=0;
-          while (w && w!==window && depth++<8) {
-            const host=w.frameElement;
+          changeStyle(el.ownerDocument);
+          el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+          let w = el.ownerDocument.defaultView, depth = 0;
+          while (w && w !== window && depth++ < 8) {
+            const host = w.frameElement;
             if (!host) break;
             changeStyle(host.ownerDocument);
-            host.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
-            w=host.ownerDocument.defaultView;
+            host.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+            w = host.ownerDocument.defaultView;
           }
           await afterPaint();
-          const rect=viewportRect(item.el);
-          if(!rect) {result.push({order:i+1,item,reason:'元素不在可捕获区域'});continue;}
-          const dataUrl=await captureTabImage();
-          result.push({order:i+1,item,rect,dataUrl});
+          const rect = viewportRect(el);
+          if (!rect) { result.push({ order: i + 1, item, reason: '元素不在可捕获区域' }); continue; }
+          const dataUrl = await captureTabImage();
+          result.push({ order: i + 1, item, rect, dataUrl });
         } catch (error) {
-          result.push({order:i+1,item,reason:'页面滚动或截图失败'});
+          result.push({ order: i + 1, item, reason: '页面滚动或截图失败' });
         }
       }
     } finally {
-      restore();
-      scrollStyles.forEach(({el,value})=>{el.style.scrollBehavior=value;});
-      if(wasVisible)rootHost.style.setProperty('visibility',wasVisible,wasPriority);
+      scrollState.restore();
+      scrollStyles.forEach(({ el, value }) => { el.style.scrollBehavior = value; });
+      if (wasVisible) rootHost.style.setProperty('visibility', wasVisible, wasPriority);
       else rootHost.style.removeProperty('visibility');
       await afterPaint();
     }
     return result;
   }
+
   async function annotatedImage(targets) {
-    const WIDTH=860, SIDE=26, CONTENT=WIDTH-SIDE*2;
-    const NOTE_MAX=520;
-    const canvas=document.createElement('canvas');canvas.width=WIDTH;
-    const ctx=canvas.getContext('2d');
-    if(!ctx)throw new Error('截图画布不可用');
-    function wrapped(text,maxWidth,font,maxLines=999) {
-      ctx.font=font; const lines=[];
-      for(const paragraph of String(text||'').split(/\r?\n/)) {
-        let line='';
-        for(const char of paragraph) {
-          if(ctx.measureText(line+char).width>maxWidth && line) {
-            lines.push(line); line=char;
-            if(lines.length>=maxLines)return lines;
-          } else line+=char;
+    const WIDTH = 860, SIDE = 26, CONTENT = WIDTH - SIDE * 2;
+    const NOTE_MAX = 520;
+    const canvas = document.createElement('canvas'); canvas.width = WIDTH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('截图画布不可用');
+    function wrapped(text, maxWidth, font, maxLines = 999) {
+      ctx.font = font; const lines = [];
+      for (const paragraph of String(text || '').split(/\r?\n/)) {
+        let line = '';
+        for (const char of paragraph) {
+          if (ctx.measureText(line + char).width > maxWidth && line) {
+            lines.push(line); line = char;
+            if (lines.length >= maxLines) return lines;
+          } else line += char;
         }
         lines.push(line);
-        if(lines.length>=maxLines)return lines;
+        if (lines.length >= maxLines) return lines;
       }
       return lines;
     }
-    const cards=[];
-    for(const target of targets) {
-      const {item,rect,order,reason}=target;
-      const note=redact((item.note||'').trim());
-      const displayedNote=note ? note.slice(0,NOTE_MAX)+(note.length>NOTE_MAX?'… [完整内容请复制文字]':'') : '[未填写修改要求]';
-      const noteLines=wrapped(displayedNote, CONTENT-36, '15px sans-serif', 13);
-      const selectorLines=wrapped(`定位: ${item.selector.short}`,CONTENT-34,'12px monospace',2);
-      const label=concise(item.name||item.text||'',100);
-      const labelLines=label?wrapped(`元素: ${label}`,CONTENT-30,'13px sans-serif',2):[];
-      const region=concise(item.region||'',160);
-      const regionLines=region?wrapped(`区域: ${region}`,CONTENT-30,'12px sans-serif',2):[];
-      const c={...target,noteLines,selectorLines,labelLines,regionLines};
-      if(!reason && target.dataUrl) {
+    const cards = [];
+    for (const target of targets) {
+      const { item, rect, reason } = target;
+      const noteText = redact((item.note || '').trim());
+      const displayedNote = noteText ? noteText.slice(0, NOTE_MAX) + (noteText.length > NOTE_MAX ? '… [完整内容请复制文字]' : '') : '[未填写修改要求]';
+      const noteLines = wrapped(displayedNote, CONTENT - 36, '15px sans-serif', 13);
+      const selectorLines = wrapped(`定位: ${item.selector.short}`, CONTENT - 34, '12px monospace', 2);
+      const label = concise(item.name || item.text || '', 100);
+      const labelLines = label ? wrapped(`元素: ${label}`, CONTENT - 30, '13px sans-serif', 2) : [];
+      const region = concise(item.region || '', 160);
+      const regionLines = region ? wrapped(`区域: ${region}`, CONTENT - 30, '12px sans-serif', 2) : [];
+      const c = { ...target, noteLines, selectorLines, labelLines, regionLines };
+      if (!reason && target.dataUrl) {
         try {
-          const img=new Image();img.src=target.dataUrl;await img.decode();
-          const sx=img.naturalWidth/innerWidth,sy=img.naturalHeight/innerHeight;
-          function bounds(start,end,max,minSize,maxSize,pad){
-            const center=(start+end)/2;
-            const length=Math.min(max,Math.min(maxSize,Math.max(minSize,end-start+2*pad)));
-            const from=Math.max(0,Math.min(max-length,center-length/2));
-            return [from,from+length];
+          const img = new Image(); img.src = target.dataUrl; await img.decode();
+          const sx = img.naturalWidth / innerWidth, sy = img.naturalHeight / innerHeight;
+          function bounds(start, end, max, minSize, maxSize, pad) {
+            const center = (start + end) / 2;
+            const length = Math.min(max, Math.min(maxSize, Math.max(minSize, end - start + 2 * pad)));
+            const from = Math.max(0, Math.min(max - length, center - length / 2));
+            return [from, from + length];
           }
-          const [l,r]=bounds(rect.left,rect.right,innerWidth,Math.min(innerWidth,400),innerWidth,50);
-          const [t,b]=bounds(rect.top,rect.bottom,innerHeight,Math.min(innerHeight,180),Math.min(innerHeight,300),76);
-          const w=r-l,h=b-t;
-          c.image=img;c.bounds={l,t,r,b};c.sx=sx;c.sy=sy;c.scale=Math.min(CONTENT/w,1.35);
-          c.outW=Math.round(w*c.scale);c.outH=Math.round(h*c.scale);
-        } catch (_) {c.reason='图片解码失败';}
+          const [l, r] = bounds(rect.left, rect.right, innerWidth, Math.min(innerWidth, 400), innerWidth, 50);
+          const [t, b] = bounds(rect.top, rect.bottom, innerHeight, Math.min(innerHeight, 180), Math.min(innerHeight, 300), 76);
+          const w = r - l, h = b - t;
+          c.image = img; c.bounds = { l, t, r, b }; c.sx = sx; c.sy = sy; c.scale = Math.min(CONTENT / w, 1.35);
+          c.outW = Math.round(w * c.scale); c.outH = Math.round(h * c.scale);
+        } catch (_) { c.reason = '图片解码失败'; }
       }
-      c.outH=c.image?c.outH:92;
-      c.outW=c.image?c.outW:CONTENT;
-      c.blockHeight=42+c.outH+62+selectorLines.length*18+labelLines.length*19+regionLines.length*18+noteLines.length*23;
+      c.outH = c.image ? c.outH : 92;
+      c.outW = c.image ? c.outW : CONTENT;
+      c.blockHeight = 42 + c.outH + 62 + selectorLines.length * 18 + labelLines.length * 19 + regionLines.length * 18 + noteLines.length * 23;
       cards.push(c);
     }
-    const total=110+cards.reduce((sum,c)=>sum+c.blockHeight+18,0)+18;
-    if(total>14000)throw new Error('任务截图总高度超过限制，请减少任务或缩短备注');
-    canvas.height=total;
-    ctx.fillStyle='#f4f6fb';ctx.fillRect(0,0,WIDTH,total);
-    ctx.fillStyle='#111b32';ctx.font='bold 22px sans-serif';
-    ctx.fillText('ElementCopy Lite · UI 修改任务截图',SIDE,40);
-    ctx.font='13px sans-serif';ctx.fillStyle='#607087';
-    ctx.fillText(`共 ${items.length} 项 · 本图含 ${cards.length} 项 · 已写 ${items.filter(item=>item.note?.trim()).length} 项（不可截图的会注明原因）`,SIDE,65);
-    ctx.font='12px sans-serif';ctx.fillStyle='#7c879a';
+    const total = 110 + cards.reduce((sum, c) => sum + c.blockHeight + 18, 0) + 18;
+    if (total > 14000) throw new Error('任务截图总高度超过限制，请减少任务或缩短备注');
+    canvas.height = total;
+    ctx.fillStyle = '#f4f6fb'; ctx.fillRect(0, 0, WIDTH, total);
+    ctx.fillStyle = '#111b32'; ctx.font = 'bold 22px sans-serif';
+    ctx.fillText('ElementCopy Lite · UI 修改任务截图', SIDE, 40);
+    ctx.font = '13px sans-serif'; ctx.fillStyle = '#607087';
+    ctx.fillText(`共 ${items.length} 项 · 本图含 ${cards.length} 项 · 已写 ${items.filter((i) => i.note?.trim()).length} 项（不可截图的会注明原因）`, SIDE, 65);
+    ctx.font = '12px sans-serif'; ctx.fillStyle = '#7c879a';
     const source = `来源: ${pageURL()}`;
     let summary = source;
-    while (summary.length > 12 && ctx.measureText(summary).width > CONTENT) summary = summary.slice(0,-2);
-    if (summary !== source) summary = summary.slice(0,-1) + '…';
-    ctx.fillText(summary,SIDE,84);
-    let y=110;
-    for(const c of cards) {
-      const top=y;
-      ctx.fillStyle='#fff';ctx.strokeStyle='#dbe3ef';ctx.lineWidth=1;
-      ctx.beginPath();ctx.roundRect(SIDE,top,CONTENT,c.blockHeight,13);ctx.fill();ctx.stroke();
-      ctx.fillStyle='#17243b';ctx.font='bold 17px sans-serif';
-      ctx.fillText(`任务 ${c.order} / ${items.length} · ${c.item.role}`,SIDE+15,y+28);
-      // Completion status belongs to the task card, not the screenshot pixels.
-      ctx.fillStyle=c.item.note?.trim()?'#128052':'#9b6a20';
-      ctx.font='bold 12px sans-serif';ctx.textAlign='right';
-      ctx.fillText(c.item.note?.trim()?'✓ 已填写':'○ 待填写',SIDE+CONTENT-16,y+27);
-      ctx.textAlign='left';
-      y+=42;
-      if(c.image) {
-        const imageX=SIDE+Math.floor((CONTENT-c.outW)/2), imageY=y;
-        ctx.save();ctx.beginPath();ctx.rect(imageX,imageY,c.outW,c.outH);ctx.clip();
-        ctx.drawImage(c.image,c.bounds.l*c.sx,c.bounds.t*c.sy,(c.bounds.r-c.bounds.l)*c.sx,(c.bounds.b-c.bounds.t)*c.sy,imageX,imageY,c.outW,c.outH);
-        const ox=imageX+(c.rect.left-c.bounds.l)*c.scale;
-        const oy=imageY+(c.rect.top-c.bounds.t)*c.scale;
-        const rw=(c.rect.right-c.rect.left)*c.scale,rh=(c.rect.bottom-c.rect.top)*c.scale;
-        ctx.strokeStyle='#2469ed';ctx.lineWidth=3;ctx.strokeRect(ox,oy,Math.max(3,rw),Math.max(3,rh));
-        const tagX=Math.max(imageX+3,Math.min(ox,imageX+c.outW-90));
-        const tagY=Math.max(imageY+3,Math.min(oy-24,imageY+c.outH-25));
-        ctx.fillStyle='#2469ed';ctx.fillRect(tagX,tagY,86,22);
-        ctx.fillStyle='#fff';ctx.font='bold 13px sans-serif';ctx.fillText(`#${c.order} · ${c.item.tag}`,tagX+6,tagY+15,80);
+    while (summary.length > 12 && ctx.measureText(summary).width > CONTENT) summary = summary.slice(0, -2);
+    if (summary !== source) summary = summary.slice(0, -1) + '…';
+    ctx.fillText(summary, SIDE, 84);
+    let y = 110;
+    for (const c of cards) {
+      const top = y;
+      ctx.fillStyle = '#fff'; ctx.strokeStyle = '#dbe3ef'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.roundRect(SIDE, top, CONTENT, c.blockHeight, 13); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#17243b'; ctx.font = 'bold 17px sans-serif';
+      ctx.fillText(`任务 ${c.order} / ${items.length} · ${c.item.role}`, SIDE + 15, y + 28);
+      ctx.fillStyle = c.item.note?.trim() ? '#128052' : '#9b6a20';
+      ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'right';
+      ctx.fillText(c.item.note?.trim() ? '✓ 已填写' : '○ 待填写', SIDE + CONTENT - 16, y + 27);
+      ctx.textAlign = 'left';
+      y += 42;
+      if (c.image) {
+        const imageX = SIDE + Math.floor((CONTENT - c.outW) / 2), imageY = y;
+        ctx.save(); ctx.beginPath(); ctx.rect(imageX, imageY, c.outW, c.outH); ctx.clip();
+        ctx.drawImage(c.image, c.bounds.l * c.sx, c.bounds.t * c.sy, (c.bounds.r - c.bounds.l) * c.sx, (c.bounds.b - c.bounds.t) * c.sy, imageX, imageY, c.outW, c.outH);
+        const ox = imageX + (c.rect.left - c.bounds.l) * c.scale;
+        const oy = imageY + (c.rect.top - c.bounds.t) * c.scale;
+        const rw = (c.rect.right - c.rect.left) * c.scale, rh = (c.rect.bottom - c.rect.top) * c.scale;
+        ctx.strokeStyle = '#2469ed'; ctx.lineWidth = 3; ctx.strokeRect(ox, oy, Math.max(3, rw), Math.max(3, rh));
+        ctx.font = 'bold 13px sans-serif';
+        const tagLabel = `#${c.order} · ${c.item.tag}`;
+        const tagW = Math.min(c.outW - 8, Math.max(64, Math.ceil(ctx.measureText(tagLabel).width) + 14));
+        const tagX = Math.max(imageX + 3, Math.min(ox, imageX + c.outW - tagW - 3));
+        const tagY = Math.max(imageY + 3, Math.min(oy - 24, imageY + c.outH - 25));
+        ctx.fillStyle = '#2469ed'; ctx.fillRect(tagX, tagY, tagW, 22);
+        ctx.fillStyle = '#fff'; ctx.fillText(tagLabel, tagX + 6, tagY + 15, tagW - 12);
         ctx.restore();
       } else {
-        ctx.fillStyle='#f9ecec';ctx.fillRect(SIDE+14,y,CONTENT-28,c.outH-4);
-        ctx.fillStyle='#a34141';ctx.font='14px sans-serif';
-        ctx.fillText(`无法截图：${c.reason||'未知错误'}。本任务文字仍会保留。`,SIDE+26,y+45);
+        ctx.fillStyle = '#f9ecec'; ctx.fillRect(SIDE + 14, y, CONTENT - 28, c.outH - 4);
+        ctx.fillStyle = '#a34141'; ctx.font = '14px sans-serif';
+        ctx.fillText(`无法截图：${c.reason || '未知错误'}。本任务文字仍会保留。`, SIDE + 26, y + 45);
       }
-      y+=c.outH+13;
-      ctx.fillStyle='#667085';ctx.font='12px monospace';
-      for(const line of c.selectorLines){ctx.fillText(line,SIDE+17,y+12);y+=18;}
-      ctx.fillStyle='#32435e';ctx.font='13px sans-serif';
-      for(const line of c.labelLines){ctx.fillText(line,SIDE+17,y+12);y+=19;}
-      ctx.fillStyle='#50647e';ctx.font='12px sans-serif';
-      for(const line of c.regionLines){ctx.fillText(line,SIDE+17,y+12);y+=18;}
-      y+=7;
-      ctx.fillStyle=c.item.note?.trim()?'#1652c4':'#9b6a20';ctx.font='bold 14px sans-serif';
-      ctx.fillText('此元素修改要求',SIDE+17,y+14);y+=22;
-      ctx.font='15px sans-serif';ctx.fillStyle='#18263e';
-      for(const line of c.noteLines){ctx.fillText(line,SIDE+17,y+15);y+=23;}
-      y=top+c.blockHeight+18;
+      y += c.outH + 13;
+      ctx.fillStyle = '#667085'; ctx.font = '12px monospace';
+      for (const line of c.selectorLines) { ctx.fillText(line, SIDE + 17, y + 12); y += 18; }
+      ctx.fillStyle = '#32435e'; ctx.font = '13px sans-serif';
+      for (const line of c.labelLines) { ctx.fillText(line, SIDE + 17, y + 12); y += 19; }
+      ctx.fillStyle = '#50647e'; ctx.font = '12px sans-serif';
+      for (const line of c.regionLines) { ctx.fillText(line, SIDE + 17, y + 12); y += 18; }
+      y += 7;
+      ctx.fillStyle = c.item.note?.trim() ? '#1652c4' : '#9b6a20'; ctx.font = 'bold 14px sans-serif';
+      ctx.fillText('此元素修改要求', SIDE + 17, y + 14); y += 22;
+      ctx.font = '15px sans-serif'; ctx.fillStyle = '#18263e';
+      for (const line of c.noteLines) { ctx.fillText(line, SIDE + 17, y + 15); y += 23; }
+      y = top + c.blockHeight + 18;
     }
-    return await new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error('无法生成 PNG')),'image/png'));
+    return await new Promise((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('无法生成 PNG')), 'image/png'));
   }
-  let copyingVisual=false;
+
+  function downloadBlob(blob) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `elementcopy-${Date.now()}.png`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   async function copyWithVisual() {
-    if(copyingVisual)return;
-    if(!items.length)return showToast('请先选择元素');
-    copyingVisual=true;visualBtn.disabled=true;
-    visualBtn.replaceChildren(svg('camera',14),document.createTextNode('逐项截图中…'));
+    if (copyingVisual) return;
+    if (!items.length) return showToast('请先选择元素');
+    copyingVisual = true; visualBtn.disabled = true;
+    visualBtn.replaceChildren(svg('camera', 13), document.createTextNode('截图中…'));
     try {
-      const shots=await screenshotTasks();
-      if (!shots.some(shot => !!shot.dataUrl)) throw new Error('没有可截图的目标');
-      const blob=await annotatedImage(shots);
-      if(!navigator.clipboard?.write||typeof ClipboardItem==='undefined')throw new Error('浏览器不支持图片剪贴板');
-      await navigator.clipboard.write([new ClipboardItem({'image/png':blob})]);
-      const missed=shots.filter(s=>!s.dataUrl).length;
-      showToast(missed ? `已复制全部 ${shots.length} 项任务；${missed} 项截图不可用，图中有注明` : `已复制 ${shots.length} 项截图及对应修改要求`);
-    } catch(error) {
-      console.warn('[ElementCopy Lite] Screenshot unavailable:',error);
-      showToast('附图复制失败，请检查剪贴板权限或减少任务数量');
+      const shots = await screenshotTasks((done, total) => {
+        visualBtn.replaceChildren(svg('camera', 13), document.createTextNode(`${done}/${total}`));
+      });
+      if (!shots.some((shot) => !!shot.dataUrl)) throw new Error('没有可截图的目标');
+      const blob = await annotatedImage(shots);
+      pendingVisualBlob = blob;
+      if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') throw new Error('浏览器不支持图片剪贴板');
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      pendingVisualBlob = null;
+      const missed = shots.filter((s) => !s.dataUrl).length;
+      showToast(
+        missed ? `已复制全部 ${shots.length} 项任务；${missed} 项截图不可用，图中有注明` : `已复制 ${shots.length} 项截图及修改要求`,
+        {
+          actionText: '再复制文字',
+          duration: 4500,
+          onAction: () => { void copyToClipboard(); }
+        }
+      );
+    } catch (error) {
+      console.warn('[ElementCopy Lite] Screenshot unavailable:', error);
+      if (pendingVisualBlob) {
+        const blob = pendingVisualBlob;
+        showToast('图片已生成但写入剪贴板受限', {
+          actionText: '下载 PNG',
+          duration: 6000,
+          onAction: () => { downloadBlob(blob); pendingVisualBlob = null; }
+        });
+      } else {
+        showToast('附图复制失败，请检查剪贴板权限或减少任务数量');
+      }
     } finally {
-      copyingVisual=false;visualBtn.disabled=false;
-      visualBtn.replaceChildren(svg('camera',14),document.createTextNode('附图复制'));
+      copyingVisual = false; visualBtn.disabled = false;
+      visualBtn.replaceChildren(svg('camera', 13), document.createTextNode('附图'));
     }
   }
+
   async function copyToClipboard() {
     if (!items.length) {
       showToast('请先点击网页，选中需要定位的元素');
       return false;
     }
-    if (items.some(({ el }) => !el.isConnected)) {
+    if (items.some((item) => !resolveItemElement(item))) {
       showToast('页面内容已变化，请重新选择失效元素');
       return false;
     }
@@ -1196,7 +1914,7 @@
         await navigator.clipboard.writeText(text);
         copied = true;
       }
-    } catch (_) { /* fallback below */ }
+    } catch (_) {}
     if (!copied) {
       const tmp = $('textarea');
       tmp.value = text;
@@ -1205,29 +1923,41 @@
       tmp.focus(); tmp.select();
       try { copied = document.execCommand('copy'); } catch (_) {}
       tmp.remove();
-      note.focus();
+      if (inlineEditorOpen) focusInlineNote();
     }
     if (copied) {
-      copyBtn.replaceChildren(svg('check', 16), document.createTextNode(items.length > 1 ? `已复制 ${items.length} 项` : '已复制'));
+      copyBtn.replaceChildren(svg('check', 13), document.createTextNode(items.length > 1 ? `已复制 ${items.length}` : '已复制'));
       showToast(items.length > 1 ? `已合并复制 ${items.length} 项任务，可直接粘贴给 AI` : '已复制定位信息，可直接粘贴给 AI');
       clearTimeout(feedbackTimer);
       feedbackTimer = setTimeout(updateCopyLabel, 1700);
-    } else showToast('复制失败，请检查浏览器剪贴板权限');
+    } else {
+      showToast('复制失败，请检查浏览器剪贴板权限');
+    }
     return copied;
   }
-  let toastTimer = 0;
-  function showToast(message) {
-    toast.textContent = message;
+
+  function showToast(message, options = null) {
+    toast.replaceChildren(document.createTextNode(message));
+    toast.classList.toggle('interactive', !!options?.actionText);
+    if (options?.actionText && typeof options.onAction === 'function') {
+      const btn = $('button', 'toast-action', options.actionText);
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        toast.hidden = true;
+        options.onAction();
+      });
+      toast.append(btn);
+    }
     toast.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { toast.hidden = true; }, 2200);
+    toastTimer = setTimeout(() => { toast.hidden = true; }, options?.duration || 2400);
   }
+
   function watch(target, type, listener, options) {
     target.addEventListener(type, listener, options);
     disposers.push(() => target.removeEventListener(type, listener, options));
   }
-  // The native extension command is handled by the service worker and forwarded
-  // only to the active tab; do not hijack the page's regular copy shortcut.
+
   function onExtensionMessage(message, _sender, sendResponse) {
     if (disposed || message?.type !== 'ELEMENTCOPY_LITE_COPY') return false;
     void copyToClipboard().then((ok) => sendResponse({ handled: true, copied: ok }))
@@ -1236,7 +1966,7 @@
   }
   function notify(active) {
     try { chrome.runtime.sendMessage({ type: 'ELEMENTCOPY_LITE_STATE', active }, () => void chrome.runtime?.lastError); }
-    catch (_) { /* extension context may have been invalidated by reload */ }
+    catch (_) {}
   }
   function destroy() {
     if (disposed) return;
@@ -1250,30 +1980,33 @@
     items = [];
     activeIndex = -1;
     hovered = null;
+    undoState = null;
+    pendingVisualBlob = null;
     delete globalThis[INSTANCE_KEY];
     notify(false);
   }
-  // Insert the overlay only after all controls have been created.
+
   (document.documentElement || document.body).append(rootHost);
   function watchPickerDocument(doc) {
     watch(doc, 'pointermove', onHover, { capture: true, passive: true });
     watch(doc, 'pointerdown', onPress, true);
     watch(doc, 'pointerup', onPress, true);
+    watch(doc, 'mousedown', onPress, true);
+    watch(doc, 'mouseup', onPress, true);
     watch(doc, 'click', onClick, true);
     watch(doc, 'dblclick', onDoubleClick, true);
     watch(doc, 'keydown', onKeyDown, true);
   }
   watchPickerDocument(document);
-  // activeTab does not grant cross-origin iframe DOM access; same-origin
-  // frames can be observed without a broad <all_urls> permission.
+
   const seenFrameDocs = new WeakSet();
   const seenFrames = new WeakSet();
-  function scanFrames(doc=document, depth=0) {
-    if (depth>5 || disposed) return;
+  function scanFrames(doc = document, depth = 0) {
+    if (depth > 5 || disposed) return;
     for (const iframe of doc.querySelectorAll('iframe')) {
       if (!seenFrames.has(iframe)) {
         seenFrames.add(iframe);
-        watch(iframe, 'load', () => { scanFrames(doc,depth); scheduleDraw(); });
+        watch(iframe, 'load', () => { scanFrames(doc, depth); scheduleDraw(); });
       }
       try {
         const child = iframe.contentDocument;
@@ -1281,30 +2014,33 @@
         if (!seenFrameDocs.has(child)) {
           seenFrameDocs.add(child);
           watchPickerDocument(child);
-          watch(child.defaultView,'scroll',scheduleDraw,{capture:true,passive:true});
+          watch(child.defaultView, 'scroll', scheduleDraw, { capture: true, passive: true });
         }
-        scanFrames(child,depth+1);
-      } catch (_) { /* cross-origin frame: only frame element is selectable */ }
+        scanFrames(child, depth + 1);
+      } catch (_) {}
     }
   }
   scanFrames();
-  let scanPending=false;
+
+  let scanPending = false;
   const frameObserver = new MutationObserver(() => {
     if (scanPending || disposed) return;
-    scanPending=true;
-    queueMicrotask(() => {scanPending=false;scanFrames();});
+    scanPending = true;
+    queueMicrotask(() => { scanPending = false; scanFrames(); });
   });
-  frameObserver.observe(document.documentElement,{childList:true,subtree:true});
+  frameObserver.observe(document.documentElement, { childList: true, subtree: true });
   disposers.push(() => frameObserver.disconnect());
+
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener(onExtensionMessage);
     disposers.push(() => chrome.runtime.onMessage.removeListener(onExtensionMessage));
   }
   watch(window, 'focus', loadShortcuts, { passive: true });
   watch(window, 'scroll', scheduleDraw, { capture: true, passive: true });
-  watch(window, 'resize', scheduleDraw, { passive: true });
+  watch(window, 'resize', () => { applyDockPosition(); scheduleDraw(); }, { passive: true });
+
   globalThis[INSTANCE_KEY] = { destroy };
-  updateHint();
+  updateDock();
   loadShortcuts();
   notify(true);
 })();
