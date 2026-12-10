@@ -28,19 +28,12 @@
     "128": "icons/icon128.png"
   },
   "commands": {
-    "toggle-picker": {
+    "_execute_action": {
       "suggested_key": {
-        "default": "Ctrl+Shift+E",
-        "mac": "Command+Shift+E"
+        "default": "Alt+Shift+E",
+        "mac": "Alt+Shift+E"
       },
       "description": "启动或退出元素拾取"
-    },
-    "copy-selection": {
-      "suggested_key": {
-        "default": "Ctrl+Shift+Y",
-        "mac": "Command+Shift+Y"
-      },
-      "description": "复制已选元素定位信息与修改要求"
     }
   }
 }

@@ -134,6 +134,8 @@
       align-items: center;
       gap: 4px;
       overflow-x: auto;
+      flex: 0 1 auto;
+      min-width: 0;
       max-width: min(320px, 38vw);
       scrollbar-width: none;
       padding: 1px 0;
@@ -311,6 +313,7 @@
     }
     .ec-callout .num { flex: none; border-radius: 5px; background: #245fe4; color: #fff; padding: 1px 5px; font-weight: 700; }
     .ec-callout .preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ec-callout.compact .preview { display: none; }
     .ec-callout.empty { border-color: #e6bb74; color: var(--ec-callout-empty-text); background: var(--ec-callout-empty-bg); }
     .ec-callout.empty .num { background: #b87c26; }
     .ec-callout.active { box-shadow: 0 0 0 2px rgba(42,111,238,.25), 0 3px 12px rgba(27,58,117,.18); }
@@ -421,7 +424,7 @@
   dock.setAttribute('aria-label', 'ElementCopy 悬浮工具栏');
 
   const dockDrag = $('div', 'dock-drag');
-  dockDrag.title = '按住拖动工具栏位置';
+  dockDrag.title = '按住拖动工具栏位置 · 双击恢复顶部居中';
   const dockMark = $('span', 'dock-mark');
   dockMark.append(svg('scan', 16));
   const dockTitle = $('span', 'dock-title', 'ElementCopy');
@@ -463,12 +466,12 @@
   visualBtn.type = 'button';
   visualBtn.title = '逐项定位页面中的已选元素，分别截图并合成一张带独立备注的 PNG';
   visualBtn.append(svg('camera', 13), document.createTextNode('附图'));
-  visualBtn.addEventListener('click', copyWithVisual);
+  visualBtn.addEventListener('click', () => void copyWithVisual());
 
   const copyBtn = $('button', 'pill-btn primary');
   copyBtn.type = 'button';
   copyBtn.append(svg('copy', 13), document.createTextNode('复制'));
-  copyBtn.addEventListener('click', copyToClipboard);
+  copyBtn.addEventListener('click', () => void copyToClipboard());
 
   const clearBtn = iconButton('trash', '清空已选元素', () => {
     if (!items.length) return;
@@ -516,6 +519,11 @@
   const endDrag = () => { dragState = null; };
   dockDrag.addEventListener('pointerup', endDrag);
   dockDrag.addEventListener('pointercancel', endDrag);
+  dockDrag.addEventListener('dblclick', () => {
+    dockPos = null;
+    applyDockPosition();
+    if (drawerOpen) positionDrawer();
+  });
 
   function applyDockPosition() {
     if (!dockPos) {
@@ -564,7 +572,7 @@
   shortcuts.append(shortcutText, shortcutSettings);
 
   const drawerFoot = $('div', 'drawer-foot');
-  drawerFoot.append($('span', '', '点击任务跳转并就地编辑 · 方向键 ↑↓ 调父子级'), $('span', '', 'Esc 收起/退出'));
+  drawerFoot.append($('span', '', '⌘/Ctrl+Enter 复制 · +Shift 附图 · ↑↓ 调父子级'), $('span', '', 'Esc 收起/退出'));
   drawer.append(drawerHead, selectedList, shortcuts, drawerFoot);
   shadow.append(drawer);
 
@@ -593,7 +601,7 @@
   const note = $('textarea', 'ie-note');
   note.id = 'elementcopy-lite-note';
   note.maxLength = 4000;
-  note.placeholder = '输入修改要求… (Enter 收起 · Shift+Enter 换行)';
+  note.placeholder = '输入修改要求… (Enter 收起 · Shift+Enter 换行 · ⌘/Ctrl+Enter 复制)';
   note.setAttribute('aria-label', '当前元素的修改要求');
 
   function syncNoteHeight() {
@@ -613,7 +621,8 @@
   });
 
   note.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       e.stopPropagation();
       closeInlineEditor();
@@ -632,25 +641,25 @@
       chrome.runtime.sendMessage({ type: 'ELEMENTCOPY_LITE_SHORTCUTS' }, (reply) => {
         if (disposed || chrome.runtime.lastError) return;
         const commands = reply?.commands || [];
-        const shortcutFor = (name) => commands.find((c) => c.name === name)?.shortcut || '';
+        const startup = commands.find((c) => c.name === '_execute_action')?.shortcut || '';
+        const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || '');
         const pretty = (key) => {
-          if (!key) return '未设置';
-          if (/Command|MacCtrl/i.test(key)) return key.replace(/Command/gi, '⌘').replace(/MacCtrl/gi, '⌃').replace(/Shift/gi, '⇧').replace(/Alt/gi, '⌥').replace(/\+/g, '');
+          if (!key) return '';
+          if (isMac || /Command|MacCtrl/i.test(key)) {
+            return key.replace(/Command/gi, '⌘').replace(/MacCtrl/gi, '⌃').replace(/Shift/gi, '⇧').replace(/Alt/gi, '⌥').replace(/\+/g, '');
+          }
           return key;
         };
-        const startup = shortcutFor('toggle-picker');
-        const copy = shortcutFor('copy-selection');
-        if (!startup || !copy) {
-          const missing = [!startup && '启动', !copy && '复制'].filter(Boolean).join('、');
-          shortcutText.textContent = `⚠ ${missing}快捷键未绑定`;
-          shortcutText.style.color = '#d97706';
-          shortcutSettings.textContent = '去绑定 ›';
-          shortcutSettings.title = '建议启动 ⌘/Ctrl+Shift+E，复制 ⌘/Ctrl+Shift+Y';
-        } else {
-          shortcutText.textContent = `启动 ${pretty(startup)} · 复制 ${pretty(copy)}`;
+        if (!startup) {
+          shortcutText.textContent = '启动快捷键未绑定（点图标可用）';
           shortcutText.style.color = '';
-          shortcutSettings.textContent = '设置 ›';
-          shortcutSettings.title = '在 Chrome 原生扩展快捷键页面修改';
+          shortcutSettings.textContent = '去设置 ›';
+          shortcutSettings.title = '在 Chrome 快捷键页绑定启动/退出键（建议 Alt+Shift+E）';
+        } else {
+          shortcutText.textContent = `启动 ${pretty(startup)} · ${isMac ? '⌘Enter' : 'Ctrl+Enter'} 复制`;
+          shortcutText.style.color = '';
+          shortcutSettings.textContent = '修改 ›';
+          shortcutSettings.title = '在 Chrome 原生扩展快捷键页面修改启动/退出键';
         }
         shortcutText.title = shortcutText.textContent;
       });
@@ -707,7 +716,7 @@
     if (tag === 'select') return '下拉框';
     if (/^h[1-6]$/.test(tag)) return '标题';
     if (tag === 'nav') return '导航';
-    if (tag === 'svg') return isChartSVG(el) ? '图表' : '图标';
+    if (tag === 'svg') return '图标';
     return tag;
   };
   const sensitiveField = (el) => {
@@ -743,11 +752,12 @@
     const v = String(value || '');
     return /^_[a-z0-9-]{12,}_\d+$/i.test(v)
       || /^(?:id__|react-select-|radix-|headlessui-|ember|:r[0-9a-z]+:|rc_select_)/i.test(v)
-      || /^[a-f0-9]{8,}$/i.test(v)
-      || /(?:^|[-_])[a-z0-9]{10,}$/i.test(v)
+      || /^(?=[a-f0-9]*\d)[a-f0-9]{8,}$/i.test(v)
+      || /(?:^|[-_])(?=[a-z0-9]*\d)[a-z0-9]{10,}$/i.test(v)
+      || /(?:^|[-_])(?=(?:[a-z0-9]*[A-Z]){3,})[a-zA-Z0-9]{10,}$/.test(v)
       || /\d{8,}/.test(v);
   };
-  const isSemanticClass = (s) => s.length >= 2 && s.length <= 26 && /^[a-zA-Z][\w-]*$/.test(s) && !/^(css-|jsx-|sc-|_|ng-|__[a-zA-Z])/i.test(s) && !/^[a-f0-9]{8,}$/i.test(s) && !/^[a-z]{1,3}\d{4,}$/i.test(s) && !isGeneratedIdentifier(s) && !/^r-[a-z0-9]{5,}$/i.test(s);
+  const isSemanticClass = (s) => s.length >= 2 && s.length <= 26 && /^[a-zA-Z][\w-]*$/.test(s) && !/^(css-|jsx-|sc-|_|ng-|__[a-zA-Z])/i.test(s) && !/^(?=[a-f0-9]*\d)[a-f0-9]{8,}$/i.test(s) && !/^[a-z]{1,3}\d{4,}$/i.test(s) && !isGeneratedIdentifier(s) && !/^r-[a-z0-9]{5,}$/i.test(s);
   const nthOfType = (el) => {
     let n = 1;
     for (let sibling = el.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
@@ -829,7 +839,7 @@
     }
     return {
       short,
-      full: full.slice(0, MAX_SELECTOR_CHARS),
+      full,
       strategy: frameDepth ? '同源 iframe 内路径（需按 frame 分层定位）' : selectorStrategy(short)
     };
   };
@@ -1149,13 +1159,18 @@
     const curr = currentItem();
     const el = curr ? resolveItemElement(curr) : null;
     const r = el ? viewportRect(el) : null;
-    if (!r) {
+    const typing = shadow.activeElement === note;
+    if (!r && !typing) {
       inlineEditor.hidden = true;
-      if (shadow.activeElement === note) note.blur();
       return;
     }
     const w = inlineEditor.offsetWidth || Math.min(300, innerWidth - 16);
     const h = inlineEditor.offsetHeight || 130;
+    if (!r) {
+      inlineEditor.style.left = `${Math.max(8, Math.round((innerWidth - w) / 2))}px`;
+      inlineEditor.style.top = `${Math.max(8, innerHeight - h - 14)}px`;
+      return;
+    }
     const dr = dock.getBoundingClientRect();
     const overlapsDock = (x, y) => !(x + w + 6 < dr.left || x > dr.right + 6 || y + h + 6 < dr.top || y > dr.bottom + 6);
 
@@ -1188,16 +1203,30 @@
     inlineEditor.style.top = `${chosen.top}px`;
   }
 
+  function syncCallout(index) {
+    const badge = callouts[index];
+    const item = items[index];
+    if (!badge || !item) return;
+    const value = (item.note || '').trim().replace(/\s+/g, ' ');
+    const compact = badge.classList.contains('compact');
+    badge.className = `ec-callout${value ? '' : ' empty'}${index === activeIndex ? ' active' : ''}${compact ? ' compact' : ''}`;
+    badge.replaceChildren($('span', 'num', `#${index + 1}`), $('span', 'preview', value ? `✓ ${value.slice(0, 75)}` : '○ 点击元素编辑'));
+    badge.title = value ? `任务 ${index + 1}: ${value}` : `任务 ${index + 1}: 尚未填写修改要求`;
+    badge._dirty = true;
+  }
+
   function updateRowNote(index) {
     count.textContent = `${items.length} / ${MAX_ITEMS} · 已写 ${items.filter((i) => i.note?.trim()).length}`;
     const row = selectedList.children[index];
     const preview = row?.querySelector('.selection-note');
-    if (!preview) return;
-    const value = (items[index]?.note || '').replace(/\s+/g, ' ').trim();
-    preview.textContent = value ? `✓ ${value.slice(0, 70)}` : '○ 待填写修改要求';
-    preview.classList.toggle('empty', !value);
-    preview.title = value || '尚未填写';
-    row.querySelector('.selection-number')?.classList.toggle('done', !!value);
+    if (preview) {
+      const value = (items[index]?.note || '').replace(/\s+/g, ' ').trim();
+      preview.textContent = value ? `✓ ${value.slice(0, 70)}` : '○ 待填写修改要求';
+      preview.classList.toggle('empty', !value);
+      preview.title = value || '尚未填写';
+      row.querySelector('.selection-number')?.classList.toggle('done', !!value);
+    }
+    syncCallout(index);
   }
 
   function moveTask(index, direction) {
@@ -1281,6 +1310,7 @@
       const callout = $('div', 'ec-callout');
       marksLayer.append(callout);
       callouts.push(callout);
+      syncCallout(i);
     });
 
     updateInlineEditor();
@@ -1320,9 +1350,7 @@
   function scheduleDraw() {
     if (!frame && !disposed) frame = requestAnimationFrame(draw);
   }
-  function positionBox(box, el) {
-    if (!el || !el.isConnected) { box.style.display = 'none'; return; }
-    const r = viewportRect(el);
+  function positionBoxRect(box, r) {
     if (!r) { box.style.display = 'none'; return; }
     box.style.display = 'block';
     box.style.left = `${r.left}px`;
@@ -1333,29 +1361,36 @@
   function draw() {
     frame = 0;
     if (disposed) return;
-    positionBox(hoverBox, paused ? null : hovered);
-    hoverBox.style.visibility = !paused && hovered && !items.some((x) => x.el === hovered) ? 'visible' : 'hidden';
+    const hoverRect = !paused && hovered && !items.some((x) => x.el === hovered) ? viewportRect(hovered) : null;
+    positionBoxRect(hoverBox, hoverRect);
+    hoverBox.style.visibility = hoverRect ? 'visible' : 'hidden';
 
     const placed = [];
+    let denseCount = 0;
     for (let i = 0; i < selectedBoxes.length; i++) {
       const el = resolveItemElement(items[i]);
-      positionBox(selectedBoxes[i], el);
-      const badge = callouts[i];
-      if (!badge) continue;
       const r = el ? viewportRect(el) : null;
+      positionBoxRect(selectedBoxes[i], r);
+      const badge = callouts[i];
+      const outlineTag = selectedBoxes[i].firstElementChild;
+      const showEditorHere = inlineEditorOpen && !paused && i === activeIndex;
+      if (outlineTag) outlineTag.style.display = (!visualPreviewOn && !showEditorHere) ? 'block' : 'none';
+      if (!badge) continue;
       // Hide callout for the active item while its inline editor is open right next to it.
-      if (!visualPreviewOn || !r || (inlineEditorOpen && !paused && i === activeIndex)) {
+      if (!visualPreviewOn || !r || showEditorHere) {
         badge.style.display = 'none';
         continue;
       }
-      const value = (items[i].note || '').trim().replace(/\s+/g, ' ');
-      badge.className = `ec-callout${value ? '' : ' empty'}${i === activeIndex ? ' active' : ''}`;
-      badge.replaceChildren($('span', 'num', `#${i + 1}`), $('span', 'preview', value ? `✓ ${value.slice(0, 75)}` : '○ 点击元素编辑'));
-      badge.title = value ? `任务 ${i + 1}: ${value}` : `任务 ${i + 1}: 尚未填写修改要求`;
       badge.style.display = 'flex';
-
-      const width = Math.max(96, Math.min(260, badge.getBoundingClientRect().width || 165));
-      const height = badge.getBoundingClientRect().height || 28;
+      if (badge._dirty) {
+        badge.classList.remove('compact');
+        const br = badge.getBoundingClientRect();
+        badge._fullW = Math.max(96, Math.min(260, br.width || 165));
+        badge._height = br.height || 28;
+        badge._dirty = false;
+      }
+      const width = badge._fullW || 165;
+      const height = badge._height || 28;
       const candidateLefts = [r.left, r.right + 8, r.left, r.left - width - 8];
       const candidateTops = [r.bottom + 6, r.top, r.top - height - 6, r.top];
       let chosen = null;
@@ -1366,13 +1401,16 @@
         if (placed.every((b) => bounds.r + 5 < b.l || bounds.l > b.r + 5 || bounds.b + 5 < b.t || bounds.t > b.b + 5)) chosen = bounds;
       }
       if (!chosen) {
-        badge.querySelector('.preview').style.display = 'none';
-        const w = Math.min(68, Math.max(36, badge.getBoundingClientRect().width));
-        const col = i % 4;
-        const row = Math.floor(i / 4);
+        badge.classList.add('compact');
+        const w = badge._compactW || (badge._compactW = Math.min(68, Math.max(36, badge.getBoundingClientRect().width || 44)));
+        const col = denseCount % 4;
+        const row = Math.floor(denseCount / 4);
         const left = Math.max(6, Math.min(innerWidth - w - 6, r.left + col * (w + 6)));
         const top = Math.max(6, Math.min(innerHeight - 28 - row * 30, r.bottom + 6));
+        denseCount++;
         chosen = { l: left, t: top, r: left + w, b: top + 28 };
+      } else {
+        badge.classList.remove('compact');
       }
       badge.style.left = `${chosen.l}px`;
       badge.style.top = `${chosen.t}px`;
@@ -1468,6 +1506,7 @@
     void copyToClipboard();
   }
   function onKeyDown(event) {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -1483,11 +1522,30 @@
       destroy();
       return;
     }
-    if (paused || !items.length || !['ArrowUp', 'ArrowDown'].includes(event.key) || isPanelEvent(event)) return;
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (paused || !items.length) return;
+    const inNote = shadow.activeElement === note;
     const fromEditable = event.composedPath().some((node) =>
       node && node.nodeType === 1 && (node.matches('textarea,input,select,[contenteditable=""],[contenteditable="true"]') || node.isContentEditable));
-    if (fromEditable) return;
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.altKey && (inNote || !fromEditable)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.shiftKey) void copyWithVisual();
+      else void copyToClipboard();
+      return;
+    }
+    if (event.key === 'Enter' && !inlineEditorOpen && !isPanelEvent(event) && !fromEditable && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      inlineEditorOpen = true;
+      updateInlineEditor();
+      draw();
+      focusInlineNote();
+      return;
+    }
+    if (!['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+    const canNavInNote = inNote && (!note.value || event.altKey);
+    if (!canNavInNote && (isPanelEvent(event) || fromEditable)) return;
+    if ((event.altKey && !canNavInNote) || event.ctrlKey || event.metaKey || event.shiftKey) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     if (event.key === 'ArrowUp') navigateParent();
@@ -1513,12 +1571,14 @@
     if (items.length > 1) lines.push('以下任务按照列表顺序排列，每项修改要求只对应其目标元素。');
     if (visualCount) lines.push(`视觉附件: 请另行粘贴 ${visualCount} 个任务的编号截图；图片与文字需分别复制。`);
     items.forEach((item, i) => {
-      const el = resolveItemElement(item) || item.el;
+      const aliveEl = resolveItemElement(item);
+      const el = aliveEl || item.el;
       lines.push('', items.length > 1 ? `[任务 ${i + 1} / ${items.length}]` : '[元素 1]', `类型: ${item.role} (${item.tag})`);
+      if (!aliveEl) lines.push('状态: 页面已更新，此元素已脱离当前 DOM（以下为选中时快照）');
       if (item.name && item.name !== item.text) lines.push(`可访问名称: ${item.name}`);
       if (item.text) lines.push(`文字: ${item.text}`);
       lines.push(`CSS Selector: ${item.selector.short}`);
-      if (item.selector.full && item.selector.full !== item.selector.short) lines.push(`完整定位路径: ${item.selector.full}`);
+      if (item.selector.full && item.selector.full !== item.selector.short) lines.push(`完整定位路径: ${item.selector.full.slice(0, MAX_SELECTOR_CHARS)}`);
       if (item.selector.strategy) lines.push(`选择器类型: ${item.selector.strategy}`);
       if (el?.id && isGeneratedIdentifier(el.id)) lines.push('动态标识提示: 已避开可能随刷新变化的 ID；请结合所在区域重新定位。');
       if (item.region) lines.push(`所属区域: ${item.region}`);
@@ -1596,14 +1656,12 @@
   }
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  async function captureTabImage() {
+  async function captureTabImage(alreadyHidden = false) {
     const oldVisibility = rootHost.style.getPropertyValue('visibility');
     const oldPriority = rootHost.style.getPropertyPriority('visibility');
-    rootHost.style.setProperty('visibility', 'hidden', 'important');
+    if (!alreadyHidden) rootHost.style.setProperty('visibility', 'hidden', 'important');
     try {
-      const waitMs = CAPTURE_MIN_INTERVAL_MS - (Date.now() - lastCaptureAt);
-      if (waitMs > 0) await sleep(waitMs);
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      if (!alreadyHidden) await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const requestOnce = () => new Promise((resolve, reject) => {
         chrome.runtime.sendMessage({ type: 'ELEMENTCOPY_LITE_CAPTURE' }, (answer) => {
           const error = chrome.runtime.lastError;
@@ -1611,20 +1669,30 @@
           else resolve(answer.dataUrl);
         });
       });
-      try {
-        lastCaptureAt = Date.now();
-        return await requestOnce();
-      } catch (err) {
-        if (/quota|MAX_CAPTURE|rate/i.test(String(err?.message || ''))) {
-          await sleep(750);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (disposed) throw new Error('已退出拾取');
+        if (lastCaptureAt) {
+          const waitMs = CAPTURE_MIN_INTERVAL_MS - (Date.now() - lastCaptureAt);
+          if (waitMs > 0) await sleep(waitMs);
+        }
+        try {
           lastCaptureAt = Date.now();
           return await requestOnce();
+        } catch (err) {
+          lastCaptureAt = Date.now();
+          if (attempt < 2 && /quota|MAX_CAPTURE|rate/i.test(String(err?.message || ''))) {
+            await sleep(750);
+            continue;
+          }
+          throw err;
         }
-        throw err;
       }
+      throw new Error('无法获取截图');
     } finally {
-      if (oldVisibility) rootHost.style.setProperty('visibility', oldVisibility, oldPriority);
-      else rootHost.style.removeProperty('visibility');
+      if (!alreadyHidden) {
+        if (oldVisibility) rootHost.style.setProperty('visibility', oldVisibility, oldPriority);
+        else rootHost.style.removeProperty('visibility');
+      }
     }
   }
 
@@ -1674,6 +1742,16 @@
   }
 
   const afterPaint = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  function needsScrollForCapture(el) {
+    const r = viewportRect(el);
+    if (!r) return true;
+    if (r.top < 32 || r.bottom > innerHeight - 32 || r.left < 16 || r.right > innerWidth - 16) return true;
+    if (el.ownerDocument === document) {
+      const raw = el.getBoundingClientRect();
+      if (Math.abs((r.right - r.left) - raw.width) > 2 || Math.abs((r.bottom - r.top) - raw.height) > 2) return true;
+    }
+    return false;
+  }
   async function screenshotTasks(onProgress) {
     const result = [];
     const scrollState = saveScrollPositions();
@@ -1690,7 +1768,9 @@
     try {
       scrollState.disableSmooth();
       changeStyle(document);
+      await afterPaint();
       for (let i = 0; i < items.length; i++) {
+        if (disposed) break;
         onProgress?.(i + 1, items.length);
         const item = items[i];
         const el = resolveItemElement(item);
@@ -1700,19 +1780,21 @@
         }
         try {
           changeStyle(el.ownerDocument);
-          el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-          let w = el.ownerDocument.defaultView, depth = 0;
-          while (w && w !== window && depth++ < 8) {
-            const host = w.frameElement;
-            if (!host) break;
-            changeStyle(host.ownerDocument);
-            host.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-            w = host.ownerDocument.defaultView;
+          if (needsScrollForCapture(el)) {
+            el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+            let w = el.ownerDocument.defaultView, depth = 0;
+            while (w && w !== window && depth++ < 8) {
+              const host = w.frameElement;
+              if (!host) break;
+              changeStyle(host.ownerDocument);
+              host.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+              w = host.ownerDocument.defaultView;
+            }
+            await afterPaint();
           }
-          await afterPaint();
           const rect = viewportRect(el);
           if (!rect) { result.push({ order: i + 1, item, reason: '元素不在可捕获区域' }); continue; }
-          const dataUrl = await captureTabImage();
+          const dataUrl = await captureTabImage(true);
           result.push({ order: i + 1, item, rect, dataUrl });
         } catch (error) {
           result.push({ order: i + 1, item, reason: '页面滚动或截图失败' });
@@ -1736,16 +1818,27 @@
     if (!ctx) throw new Error('截图画布不可用');
     function wrapped(text, maxWidth, font, maxLines = 999) {
       ctx.font = font; const lines = [];
-      for (const paragraph of String(text || '').split(/\r?\n/)) {
+      const ellipsize = () => {
+        if (!lines.length) return;
+        let last = lines[lines.length - 1];
+        while (last.length > 1 && ctx.measureText(`${last}…`).width > maxWidth) last = last.slice(0, -1);
+        lines[lines.length - 1] = `${last}…`;
+      };
+      const paragraphs = String(text || '').split(/\r?\n/);
+      for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
+        const paragraph = paragraphs[pIdx];
         let line = '';
         for (const char of paragraph) {
           if (ctx.measureText(line + char).width > maxWidth && line) {
             lines.push(line); line = char;
-            if (lines.length >= maxLines) return lines;
+            if (lines.length >= maxLines) { ellipsize(); return lines; }
           } else line += char;
         }
         lines.push(line);
-        if (lines.length >= maxLines) return lines;
+        if (lines.length >= maxLines) {
+          if (pIdx < paragraphs.length - 1) ellipsize();
+          return lines;
+        }
       }
       return lines;
     }
@@ -1821,7 +1914,9 @@
         const tagLabel = `#${c.order} · ${c.item.tag}`;
         const tagW = Math.min(c.outW - 8, Math.max(64, Math.ceil(ctx.measureText(tagLabel).width) + 14));
         const tagX = Math.max(imageX + 3, Math.min(ox, imageX + c.outW - tagW - 3));
-        const tagY = Math.max(imageY + 3, Math.min(oy - 24, imageY + c.outH - 25));
+        const preferAbove = oy - 24 >= imageY + 3;
+        const preferBelow = !preferAbove && oy + rh + 26 <= imageY + c.outH;
+        const tagY = preferAbove ? oy - 24 : preferBelow ? oy + rh + 2 : Math.max(imageY + 3, Math.min(oy - 24, imageY + c.outH - 25));
         ctx.fillStyle = '#2469ed'; ctx.fillRect(tagX, tagY, tagW, 22);
         ctx.fillStyle = '#fff'; ctx.fillText(tagLabel, tagX + 6, tagY + 15, tagW - 12);
         ctx.restore();
@@ -1877,7 +1972,7 @@
         {
           actionText: '再复制文字',
           duration: 4500,
-          onAction: () => { void copyToClipboard(); }
+          onAction: () => { void copyToClipboard(shots.length); }
         }
       );
     } catch (error) {
@@ -1898,16 +1993,14 @@
     }
   }
 
-  async function copyToClipboard() {
+  async function copyToClipboard(visualCount = 0) {
     if (!items.length) {
       showToast('请先点击网页，选中需要定位的元素');
       return false;
     }
-    if (items.some((item) => !resolveItemElement(item))) {
-      showToast('页面内容已变化，请重新选择失效元素');
-      return false;
-    }
-    const text = buildPrompt();
+    const vc = typeof visualCount === 'number' && visualCount > 0 ? visualCount : 0;
+    const staleCount = items.filter((item) => !resolveItemElement(item)).length;
+    const text = buildPrompt(vc);
     let copied = false;
     try {
       if (navigator.clipboard?.writeText) {
@@ -1927,7 +2020,10 @@
     }
     if (copied) {
       copyBtn.replaceChildren(svg('check', 13), document.createTextNode(items.length > 1 ? `已复制 ${items.length}` : '已复制'));
-      showToast(items.length > 1 ? `已合并复制 ${items.length} 项任务，可直接粘贴给 AI` : '已复制定位信息，可直接粘贴给 AI');
+      const msg = staleCount
+        ? `已复制 ${items.length} 项（其中 ${staleCount} 项已脱离页面，保留定位快照）`
+        : (items.length > 1 ? `已合并复制 ${items.length} 项任务，可直接粘贴给 AI` : '已复制定位信息，可直接粘贴给 AI');
+      showToast(msg);
       clearTimeout(feedbackTimer);
       feedbackTimer = setTimeout(updateCopyLabel, 1700);
     } else {
@@ -1958,12 +2054,6 @@
     disposers.push(() => target.removeEventListener(type, listener, options));
   }
 
-  function onExtensionMessage(message, _sender, sendResponse) {
-    if (disposed || message?.type !== 'ELEMENTCOPY_LITE_COPY') return false;
-    void copyToClipboard().then((ok) => sendResponse({ handled: true, copied: ok }))
-      .catch(() => sendResponse({ handled: true, copied: false }));
-    return true;
-  }
   function notify(active) {
     try { chrome.runtime.sendMessage({ type: 'ELEMENTCOPY_LITE_STATE', active }, () => void chrome.runtime?.lastError); }
     catch (_) {}
@@ -2023,18 +2113,18 @@
   scanFrames();
 
   let scanPending = false;
-  const frameObserver = new MutationObserver(() => {
+  const frameObserver = new MutationObserver((mutations) => {
     if (scanPending || disposed) return;
+    const hasIframeMutation = mutations.some((m) =>
+      Array.from(m.addedNodes).some((node) => node.nodeType === 1 && (node.localName === 'iframe' || node.querySelector?.('iframe')))
+    );
+    if (!hasIframeMutation) return;
     scanPending = true;
     queueMicrotask(() => { scanPending = false; scanFrames(); });
   });
   frameObserver.observe(document.documentElement, { childList: true, subtree: true });
   disposers.push(() => frameObserver.disconnect());
 
-  if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
-    chrome.runtime.onMessage.addListener(onExtensionMessage);
-    disposers.push(() => chrome.runtime.onMessage.removeListener(onExtensionMessage));
-  }
   watch(window, 'focus', loadShortcuts, { passive: true });
   watch(window, 'scroll', scheduleDraw, { capture: true, passive: true });
   watch(window, 'resize', () => { applyDockPosition(); scheduleDraw(); }, { passive: true });

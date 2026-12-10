@@ -19,22 +19,6 @@ async function toggleTab(tabId) {
 }
 
 chrome.action.onClicked.addListener((tab) => toggleTab(tab.id));
-chrome.commands.onCommand.addListener(async (command) => {
-  if (command !== 'toggle-picker' && command !== 'copy-selection') return;
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (typeof tab?.id !== 'number') return;
-  if (command === 'toggle-picker') {
-    await toggleTab(tab.id);
-    return;
-  }
-  // A keyboard command is a user gesture, so activeTab also grants temporary
-  // permission to inject the picker when copy is pressed before starting it.
-  try {
-    const reply = await chrome.tabs.sendMessage(tab.id, { type: 'ELEMENTCOPY_LITE_COPY' });
-    if (reply?.handled) return;
-  } catch (_) { /* no live picker in this tab */ }
-  await toggleTab(tab.id);
-});
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'ELEMENTCOPY_LITE_CAPTURE') {
